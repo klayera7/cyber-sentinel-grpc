@@ -1,8 +1,9 @@
 # Cyber Sentinel — Documentação
 
 Monitoramento de sistema: um coletor lê CPU/RAM/GPU e envia por streaming gRPC;
-o servidor combina regras rápidas e Ollama (`llama3.1`) para gerar diagnósticos,
-que também são publicados no RabbitMQ para uma máquina de estados independente.
+o servidor devolve respostas imediatas por regra/cache e agenda diagnósticos Ollama
+(`llama3.1`) em background, também publicados no RabbitMQ para uma máquina de
+estados independente.
 
 ## Arquitetura
 
@@ -21,11 +22,13 @@ que também são publicados no RabbitMQ para uma máquina de estados independent
 ```
 
 O painel **embute** o servidor gRPC e o coletor: ao clicar em "Iniciar", ele sobe
-o servidor (em processo), inicia a coleta e passa a enviar a telemetria pelo
-próprio stream gRPC, exibindo gráficos e diagnósticos.
+o servidor (em processo), inicia a coleta e passa a enviar telemetria pelo
+stream gRPC. Regras rápidas retornam sem esperar o Ollama; as respostas da IA
+chegam em mensagens separadas quando a inferência termina.
 
-Após cada amostra processada, o servidor também grava um evento no outbox SQLite.
-Um worker publica os eventos em RabbitMQ; o processo independente `consumer/`
+O servidor grava no outbox SQLite o diagnóstico rápido de cada amostra e, quando
+termina, também o resultado da IA. Um worker publica os eventos em RabbitMQ; o
+processo independente `consumer/`
 consome a fila, persiste o estado e registra transições. Ao clicar em **Iniciar**
 no painel, `consumer/main.py` é iniciado como processo filho e encerrado junto
 com a sessão de monitoramento.
@@ -141,10 +144,12 @@ consumidor enquanto o painel estiver ativo.
 - `SendAlert` entrega alertas para a fila thread-safe da interface. O painel
   mostra um toast e mantém o alerta no sino/histórico mesmo se o toast for
   ignorado. Abrir o sino marca os alertas como lidos.
-- O menu **Histórico da sessão** consulta um SQLite `:memory:` com diagnósticos,
+ - O menu **Histórico da sessão** consulta um SQLite `:memory:` com diagnósticos,
   decisões, notificações e logs operacionais. Ele continua recebendo registros
   com a janela fechada, oferece filtros/pesquisa/paginação e é descartado quando
-  o app termina; não guarda amostras brutas de telemetria.
+  o app termina; não guarda amostras brutas de telemetria. Se chegarem registros
+  enquanto a pessoa lê itens antigos, o scroll não é reconstruído; um contador
+  indica novidades e **Mais recentes** volta ao topo.
 - Configuração: `RABBITMQ_URL`, `GRPC_TARGET`, `SENTINEL_HOST_ID`,
   `SENTINEL_OUTBOX_DB`, `SENTINEL_STATE_DB`, `SENTINEL_CPU_LIMIT` e
   `SENTINEL_RAM_LIMIT`; `RABBITMQ_SERVICE_NAME` altera o nome do serviço
@@ -154,6 +159,40 @@ consumidor enquanto o painel estiver ativo.
   local; para acesso remoto, configure usuário dedicado e TLS. Se o serviço
   estiver ausente ou sem permissão, o painel avisa e continua a coleta usando o
   outbox da sessão; as pendências não passam para a sessão seguinte.
+ - O botão **ESTRESSAR** solicita uma carga auxiliar; enquanto o worker está
+  ativo, mostra **Parar Estresse**. Há no máximo um worker, de baixa prioridade
+  e sem timeout. Ele não reinicia automaticamente após parar; uma nova carga
+  pode ser solicitada manualmente e passa pelas mesmas validações. O botão
+  principal **Parar** encerra a coleta e o monitoramento. A carga CPU multicore
+  sobe gradualmente e tenta atingir o limite global; a RAM é alocada em blocos até o necessário para
+  alcançar o limite configurado, mais margem de arredondamento, limitada a
+  `min(4 GiB, 25% da RAM total, memória disponível menos max(768 MiB, 10% da RAM
+  total) menos 128 MiB de cushion)`. Cada bloco é arredondado para baixo a 4096
+  bytes e `available` é revalidado depois de tocar a alocação; se o cushion for
+  consumido, o bloco é solto e o worker para. Se o alvo não couber após preservar
+  reserva+cushion, a UI informa que ele é inalcançável e usa somente o cap seguro.
+  A alocação fica retida até o worker parar. Ele encerra somente a si próprio ao
+  atingir o teto de segurança, perder o processo pai ou falhar ao ler CPU/RAM. A interface também
+  o encerra ao receber estado
+  CRÍTICO, ficar sem amostra local atual, atingir o corte térmico ou usar fallback
+  local quando o heartbeat estiver ausente, falhar ou tiver mais de 6 s. O
+  estado CRÍTICO é o gatilho quando o heartbeat está fresco (a máquina precisa
+  das duas amostras críticas); no fallback local, CPU/RAM usam os limites
+  configurados e GPU/VRAM/temperatura usam seus limites críticos da máquina de
+  estados. Um CRÍTICO antigo não é confiado: a amostra local atual decide. Em
+  todos esses casos, apenas o worker para: o botão volta para **ESTRESSAR** e
+  o painel continua monitorando. **Parar Estresse** interrompe só o worker.
+  A UI exibe **Temperatura atual: X °C**; `Distance to TjMax` é usada apenas
+  internamente para segurança. Sem ambas as leituras atuais, a carga não inicia ou para.
+  O corte é `Distance to TjMax <= 10 °C`; o app não eleva privilégios nem infere
+  throttling. Parar a coleta ou fechar o painel cancela o timer, encerra o worker
+  e fecha o leitor de sensores. O leitor requer Windows x64, Pythonnet 3.2.1,
+  .NET Framework 4.7.2+, PawnIO 2.x instalado separadamente e execução como
+  administrador para acessar os sensores. O painel não instala o driver nem
+  solicita elevação. As DLLs LHM e dependências MPL/MIT estão em `vendor/lhm`
+  e entram no `.exe`.
+  Disponibilidade de `Distance to TjMax` depende de CPU/driver. Sem leitura
+  confiável, o teste permanece em monitoramento e não aplica carga.
 
 Gerar o executável:
 
@@ -221,7 +260,8 @@ marcado como interrompido quando uma sessão posterior começar.
     entrega à UI e responde com `AlertAck`; deduplica por `alert_id`.
   - `StreamTelemetry` (streaming bidirecional) — usado de fato.
 - Mensagens: `TelemetryData` (CPU/RAM/GPU e `top_processes`), `ProcessTelemetry`
-  (PID, nome, `create_time`, CPU/RAM e RSS), `AnalysisResponse` (diagnóstico),
+  (PID, nome, `create_time`, CPU/RAM e RSS), `AnalysisResponse` (diagnóstico e
+  origem `IA`, `regra` ou `cache`),
   `AlertRequest` (nível, mensagem e `ProcessRecommendation` opcional para a
   sugestão de encerramento) e `AlertAck`. Os
   campos opcionais de sensor distinguem "sem sensor" de "valor zero" via
@@ -243,23 +283,27 @@ python -m grpc_tools.protoc -I proto --python_out=proto --grpc_python_out=proto 
   reenviado. No servidor standalone sem sessão, o outbox continua disponível
   para a próxima execução.
 - `iniciar_servidor()` é o modo standalone (bloqueia em `wait_for_termination`).
-- `StreamTelemetry`: a telemetria continua sendo recebida em todas as amostras.
-  Estados normais recebem diagnóstico determinístico imediato; estados elevados
-  consultam `ollama.generate` quando não há resposta em cache. Em cache miss, o
-  prompt recebe os valores reais de CPU, RAM, GPU/VRAM e temperatura da GPU.
+- `StreamTelemetry`: devolve a resposta imediata por regra/cache de cada amostra sem aguardar
+  o Ollama. A primeira amostra agenda uma análise da IA mesmo em estado normal;
+  há nova análise a cada 20 s em estado normal e 10 s quando elevado, além de
+  consulta imediata quando muda a faixa de métricas ou o nível de risco.
+- As chamadas Ollama rodam em background, limitadas a uma inferência ativa e
+  uma amostra pendente; novas amostras substituem a pendente para evitar fila
+  atrasada. O cooldown mínimo entre inícios de chamadas é 5 s.
 - `server/diagnostico.py`: agrupa chaves em faixas de 10% para CPU/RAM/GPU/VRAM
   e 5 °C para a temperatura da GPU. O cache LRU mantém até 100 respostas por
-  10 minutos; chamadas à IA têm cooldown de 4 segundos e são limitadas a uma
-  inferência simultânea. Os diagnósticos determinísticos cobrem também estados
-  elevados quando o cooldown impede uma chamada.
-- O servidor registra a origem (`IA`, `cache` ou `regra`). Falhas da IA são
-  registradas no servidor e produzem o diagnóstico determinístico como fallback;
-  a stream gRPC continua ativa.
+  10 minutos. A primeira análise, atualizações periódicas e mudanças relevantes
+  não são suprimidas pelo cache; nos demais estados elevados, faixas repetidas
+  podem reutilizar a resposta em cache.
+- O feed identifica cada resultado como `IA`, `REGRA` ou `CACHE`. Falhas do
+  Ollama são registradas e não interrompem o stream nem as respostas rápidas.
+  Atualizações repetidas da IA continuam visíveis; regras/cache consecutivos
+  com o mesmo texto são deduplicados visualmente.
 - `_host_ollama()` lê `OLLAMA_HOST` e normaliza para `http://...`.
 - `_extrair_texto()` aceita resposta como dict (versões antigas do pacote
   `ollama`) ou objeto (versões novas).
-- `app/main.py` suprime cards consecutivos com o mesmo texto para evitar que
-  estados estáveis encham o feed com diagnósticos repetidos.
+- `app/main.py` mostra a origem no feed; deduplica texto repetido de regra/cache,
+  mas mantém cada atualização periódica da IA visível.
 
 ## Coletor (`collector/client.py` e `app/coletor.py`)
 
@@ -269,7 +313,8 @@ python -m grpc_tools.protoc -I proto --python_out=proto --grpc_python_out=proto 
   - **métricas** — lê CPU/RAM (psutil) e GPU/temperatura (`app/sensores.py`),
     monta uma `Amostra` (dataclass), alimenta o histórico (deque) e mantém
     apenas a amostra mais recente numa fila de envio (`maxsize=1`).
-  - **gRPC** — abre `StreamTelemetry` e recebe os diagnósticos numa fila.
+  - **gRPC** — abre `StreamTelemetry` e recebe texto e origem do diagnóstico
+    (`IA`, `regra` ou `cache`) numa fila.
 - O desacoplamento garante que gráficos sigam suaves mesmo quando a inferência
   (CPU) é lenta.
 
@@ -314,6 +359,11 @@ python -m grpc_tools.protoc -I proto --python_out=proto --grpc_python_out=proto 
     amarelo 60–75 °C, vermelho ≥ 75 °C.
   - Amostras sem sensor viram `NaN`: o traço fica interrompido em vez de cair
     para zero.
+  - A janela visível mostra as últimas 150 amostras (o histórico guarda 600) e
+    só há redesenho quando chega uma amostra nova.
+  - O layout é fixo (sem `tight_layout` por quadro), os artistas são criados
+    uma vez e, quando possível, só as linhas/áreas/títulos são blitados sobre o
+    fundo em cache; mudanças de escala fazem um redraw completo.
 - `markdown.py` — renderizador leve (sem dependências) que converte títulos
   (`#`), `**negrito**`, *itálico*, `` `código` `` e listas (`-`, `1.`) em tags
   do `tk.Text`.
@@ -339,7 +389,4 @@ servidor em processo, então o `.exe` não precisa invocar outro Python.
 
 ## Pontos em aberto
 
-- Temperatura de CPU: hoje só a GPU é lida (`nvidia-smi`). Para incluir a CPU é
-  preciso LibreHardwareMonitor + `pythonnet` (exige execução como
-  administrador e empacotar a DLL no `.exe`).
 - Reintroduzir Docker (ver plano da "Abordagem A" na memória do agente).

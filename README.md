@@ -1,8 +1,8 @@
 # cyber-sentinel-grpc
 
-Servidor gRPC que recebe telemetria (CPU/RAM/GPU) de um coletor, aplica regras
-rápidas para estados comuns e usa Ollama (`llama3.1`) com cache para analisar
-estados elevados e devolver diagnósticos.
+Servidor gRPC que recebe telemetria (CPU/RAM/GPU), devolve diagnósticos imediatos
+por regra/cache e consulta Ollama (`llama3.1`) em background para atualizações
+periódicas e mudanças relevantes, com cache para estados repetidos.
 
 ## Arquitetura
 
@@ -21,16 +21,21 @@ estados elevados e devolver diagnósticos.
 ```
 
 Tudo roda **nativo no Windows**: o Ollama serve o modelo localmente, o servidor
-gRPC usa regras instantâneas para estados comuns e consulta o Ollama com cache
-para estados elevados. Ao clicar em **Iniciar**, também inicia o consumidor de
-estados como processo filho. O coletor usa `psutil` para
-ler CPU/RAM reais da máquina e envia via streaming. Uso da GPU, VRAM e
-temperatura da GPU vêm de `nvidia-smi` (sem precisar de administrador); se não
-houver GPU NVIDIA, esses campos são simplesmente omitidos.
+gRPC devolve respostas instantâneas por regra/cache e agenda inferências sem
+bloquear o stream. Há uma análise inicial, atualizações periódicas e consultas
+em mudanças relevantes; estados repetidos podem usar o cache. Ao clicar em
+**Iniciar**, também inicia o consumidor de estados como processo filho. O coletor usa `psutil` para ler CPU/RAM reais da
+máquina e envia via streaming. Uso da GPU, VRAM e temperatura da GPU vêm de
+`nvidia-smi`; a temperatura da CPU e a distância até TjMax são lidas em modo
+somente leitura pelo LibreHardwareMonitor. Nenhum componente tenta elevar
+privilégios automaticamente.
 
 ## Pré-requisitos
 
-1. **Python 3.10+** instalado (testado com 3.12).
+1. **Windows x64** com **Python 3.10+ de 64 bits** (testado com 3.12 e 3.14) e
+   **.NET Framework 4.7.2+** para o sensor térmico. O build recusa Python 32 bits.
+   Execute o painel como administrador para o LibreHardwareMonitor acessar os
+   sensores; sem leitura de CPU/TjMax, o teste de estresse fica desabilitado.
 2. **Ollama** instalado nativamente no Windows: https://ollama.com/download
 3. RabbitMQ instalado como serviço Windows (com Erlang). O botão **Iniciar** do
    painel tenta ativar o serviço e aguarda o endpoint `127.0.0.1:5672`; execute
@@ -112,6 +117,29 @@ automático.
 
 Um painel único que reúne servidor + coletor + visualização numa só janela
 (gráficos de CPU/RAM/GPU/temperatura da GPU em tempo real e feed de diagnósticos da IA).
+O botão **ESTRESSAR** solicita uma carga auxiliar de baixa prioridade; enquanto
+o worker estiver ativo, mostra **Parar Estresse**. A carga pode elevar CPU e RAM
+até os limites globais; não há timeout nem reinício automático. Ao receber estado
+CRÍTICO, chegar a um limite de segurança, perder amostras atuais ou chegar a
+10 °C do TjMax, somente a carga para, o botão volta a **ESTRESSAR** e o painel
+continua monitorando. Uma nova carga pode ser solicitada manualmente depois de
+passar novamente pelas verificações de segurança. O botão principal **Parar**
+encerra a coleta e o monitoramento. Se o heartbeat salvo estiver ausente, falhar ou tiver mais de 6
+segundos, a segurança usa a amostra local atual para CPU/RAM e limites críticos
+de GPU/VRAM/temperatura; a carga para na primeira amostra local que cruzar esses
+limites. A RAM cresce em blocos pelo necessário para buscar o limite configurado,
+mais uma margem de arredondamento, limitada a `min(4 GiB, 25% da RAM total,
+memória disponível menos max(768 MiB, 10% da RAM total) menos 128 MiB de cushion)`.
+Cada bloco respeita páginas de 4096 bytes e a disponibilidade é verificada de novo
+depois de tocar a alocação. Se a memória segura não bastar, a UI informa que o
+alvo não é alcançável e mantém reserva+cushion. A RAM permanece alocada enquanto
+o worker estiver ativo. Sem leitura atual de
+temperatura da CPU e Distance to TjMax, a carga não inicia ou é interrompida. A
+interface exibe apenas **Temperatura atual: X °C**; a distância até TjMax é usada
+internamente para segurança, não como detecção de throttling. O LHM
+também requer o driver PawnIO 2.x instalado no Windows; o painel não instala
+drivers nem solicita elevação de privilégios.
+**Parar Estresse** interrompe só o worker e mantém o monitoramento.
 
 ```bash
 pip install -r requirements-app.txt
@@ -132,6 +160,8 @@ python build_exe.py      # gera dist/cyber-sentinel.exe
 - `collector/` — cliente que envia CPU/RAM via streaming
 - `app/` — interface gráfica (Tkinter) com servidor + coletor embutidos
   - `sensores.py` — leitura de GPU/VRAM/temperatura da GPU via `nvidia-smi`
+  - `sensor_cpu.py` — temperatura da CPU e distância até TjMax via LHM
+  - `stress_worker.py` — worker único de carga progressiva CPU/RAM
   - `processos.py` — top processos e encerramento com validação
   - `rabbitmq_service.py` — inicialização/verificação do serviço RabbitMQ
   - `historico.py` — histórico filtrável em memória da sessão
