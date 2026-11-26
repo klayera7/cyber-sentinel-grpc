@@ -24,11 +24,11 @@ def inserir(widget, texto, base=()):
     linhas = (texto or '').splitlines()
     for linha in linhas:
         if linha.startswith('### '):
-            widget.insert('end', linha[4:] + '\n', (*base, 'h3'))
+            _inserir_inline(widget, linha[4:] + '\n', (*base, 'h3'))
         elif linha.startswith('## '):
-            widget.insert('end', linha[3:] + '\n', (*base, 'h2'))
+            _inserir_inline(widget, linha[3:] + '\n', (*base, 'h2'))
         elif linha.startswith('# '):
-            widget.insert('end', linha[2:] + '\n', (*base, 'h1'))
+            _inserir_inline(widget, linha[2:] + '\n', (*base, 'h1'))
         elif re.match(r'^\s*\d+[.)]\s+', linha):
             marc = re.match(r'^\s*\d+[.)]\s+', linha).group(0)
             resto = linha[len(marc):]
