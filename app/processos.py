@@ -1,10 +1,14 @@
 import os
 import subprocess
+import threading
+import time
 
 import psutil
 
 
 PROCESSOS_POR_AMOSTRA = 10
+INTERVALO_VIGIA_PROCESSOS = 1.0
+RATE_LIMIT_EXECUTAVEL = 60.0
 
 _PROCESSOS_PROTEGIDOS = {
     'system',
@@ -121,6 +125,115 @@ def _snapshot_processos():
     except psutil.Error as erro:
         return None, erro
     return processos, None
+
+
+def _snapshot_vigia_processos():
+    try:
+        pids_aplicativo = _pids_do_aplicativo(estrito=True)
+        processos = {}
+        for processo in psutil.process_iter():
+            try:
+                with processo.oneshot():
+                    pid = processo.pid
+                    if pid in pids_aplicativo:
+                        continue
+                    nome = processo.name()
+                    if nome_protegido(nome):
+                        continue
+                    ppid = processo.ppid()
+                    criado = processo.create_time()
+                    try:
+                        exe = processo.exe()
+                    except psutil.AccessDenied:
+                        exe = None
+                processos[pid] = {
+                    'pid': pid,
+                    'ppid': ppid,
+                    'name': nome,
+                    'create_time': criado,
+                    'exe_path': _caminho_executavel(exe) if exe else None,
+                }
+            except (psutil.Error, OSError):
+                continue
+        return processos
+    except (psutil.Error, OSError):
+        return None
+
+
+class VigiaNovosProcessos:
+    def __init__(
+        self, ao_novo_processo, estado_critico,
+        intervalo=INTERVALO_VIGIA_PROCESSOS,
+        rate_limit=RATE_LIMIT_EXECUTAVEL,
+        relogio=None, event_factory=None, thread_factory=None,
+    ):
+        self.ao_novo_processo = ao_novo_processo
+        self.estado_critico = estado_critico
+        self.intervalo = intervalo
+        self.rate_limit = rate_limit
+        self._relogio = relogio or time.monotonic
+        self._event_factory = event_factory or threading.Event
+        self._thread_factory = thread_factory or threading.Thread
+        self._parar = self._event_factory()
+        self._thread = None
+        self._anterior = None
+        self._avisos = {}
+
+    def iniciar(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._parar.clear()
+        self._anterior = None
+        self._thread = self._thread_factory(
+            target=self._loop, name='vigia-novos-processos', daemon=True,
+        )
+        self._thread.start()
+
+    def _loop(self):
+        while not self._parar.is_set():
+            self._observar_uma_vez()
+            self._parar.wait(self.intervalo)
+
+    def _observar_uma_vez(self):
+        atual = _snapshot_vigia_processos()
+        if atual is None:
+            self._anterior = None
+            return
+        anterior = self._anterior
+        self._anterior = atual
+        if anterior is None:
+            return
+
+        agora = self._relogio()
+        self._avisos = {
+            chave: enviado_em for chave, enviado_em in self._avisos.items()
+            if agora - enviado_em < self.rate_limit
+        }
+        for pid, processo in atual.items():
+            anterior_processo = anterior.get(pid)
+            if (
+                anterior_processo is not None
+                and anterior_processo['create_time'] == processo['create_time']
+            ):
+                continue
+            executavel = processo['exe_path'] or processo['name'].casefold()
+            if executavel in self._avisos:
+                continue
+            try:
+                if not self.estado_critico():
+                    continue
+                self.ao_novo_processo(processo)
+            except Exception:
+                continue
+            self._avisos[executavel] = agora
+
+    def parar(self, timeout=1.5):
+        self._parar.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        if thread is None or not thread.is_alive():
+            self._thread = None
 
 
 def preparar_grupo_processo(pid, create_time, nome_esperado):

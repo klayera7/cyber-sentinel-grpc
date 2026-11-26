@@ -4,3 +4,4 @@ ollama
 psutil
 matplotlib
 pika
+pythonnet==3.2.1
