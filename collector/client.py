@@ -63,7 +63,8 @@ def run():
             respostas_do_servidor = stub.StreamTelemetry(generate_telemetry())
 
             for resposta in respostas_do_servidor:
-                print(f"[Servidor/IA devolveu]: {resposta.diagnosis}")
+                origem = resposta.source or 'regra'
+                print(f'[{origem.upper()}] {resposta.diagnosis}')
 
         except KeyboardInterrupt:
             print("\nColetor desligado pelo utilizador.")

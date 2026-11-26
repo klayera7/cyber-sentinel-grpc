@@ -108,10 +108,10 @@ class StateStore:
         )
         self._inicializar()
 
-    def _conectar(self):
-        conexao = sqlite3.connect(self.caminho, timeout=10)
+    def _conectar(self, timeout=10):
+        conexao = sqlite3.connect(self.caminho, timeout=timeout)
         conexao.row_factory = sqlite3.Row
-        conexao.execute('PRAGMA busy_timeout=10000')
+        conexao.execute(f'PRAGMA busy_timeout={round(timeout * 1000)}')
         conexao.execute('PRAGMA synchronous=FULL')
         return conexao
 
@@ -319,8 +319,8 @@ class StateStore:
         finally:
             conexao.close()
 
-    def evento_processado(self, event_id):
-        conexao = self._conectar()
+    def evento_processado(self, event_id, timeout=10):
+        conexao = self._conectar(timeout=timeout)
         try:
             return conexao.execute(
                 'SELECT 1 FROM processed_events WHERE event_id = ?',
@@ -340,6 +340,20 @@ class StateStore:
         finally:
             conexao.close()
 
+    def estado_atual_com_atualizacao(self, host_id, timeout=0.15):
+        conexao = self._conectar(timeout=timeout)
+        try:
+            linha = conexao.execute(
+                'SELECT current_state, updated_at FROM machine_states WHERE host_id = ?',
+                (host_id,),
+            ).fetchone()
+            return (
+                (linha['current_state'], linha['updated_at'])
+                if linha else (None, None)
+            )
+        finally:
+            conexao.close()
+
     def listar_transicoes(self, limite=100):
         conexao = self._conectar()
         try:
@@ -353,8 +367,8 @@ class StateStore:
         finally:
             conexao.close()
 
-    def alertas_pendentes(self):
-        conexao = self._conectar()
+    def alertas_pendentes(self, timeout=10):
+        conexao = self._conectar(timeout=timeout)
         try:
             transicoes = conexao.execute(
                 '''SELECT event_id, host_id, previous_state, current_state,

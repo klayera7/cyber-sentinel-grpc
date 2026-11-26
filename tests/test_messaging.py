@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -8,7 +9,7 @@ import time
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psutil
 import collector.client as collector_client
@@ -16,6 +17,7 @@ import consumer.main as consumer_main
 from consumer.main import _processar_mensagem
 from consumer.state_machine import MaquinaEstados
 from consumer.state_store import StateStore
+from app import stress_worker
 from app import config_limites, rabbitmq_service
 from app.historico import HistoricoSessao
 from app.main import App
@@ -31,7 +33,12 @@ from messaging.config import caminho_dados_sessao
 from server.outbox import OutboxSQLite
 from server.rabbit_publisher import PublicadorRabbitMQ
 from server.main import ServidorMonitorizacao
-from server.diagnostico import diagnostico_rapido, estado_interessante
+from server.diagnostico import (
+    AgendadorDiagnosticos,
+    CacheDiagnostico,
+    diagnostico_rapido,
+    estado_interessante,
+)
 import system_monitor_pb2 as pb
 
 
@@ -55,6 +62,44 @@ def _evento(event_id, cpu=20, ram=30, gpu=20, vram=10, temperatura=50):
     }
 
 
+def _amostra(
+    cpu, ram, inicio_monotonic=None, gpu=None, gpu_mem=None, temp=None,
+):
+    return SimpleNamespace(
+        cpu=cpu,
+        ram=ram,
+        gpu=gpu,
+        gpu_mem=gpu_mem,
+        temp=temp,
+        inicio_monotonic=(
+            time.monotonic() if inicio_monotonic is None else inicio_monotonic
+        ),
+    )
+
+
+def _heartbeat_teste(estado='NORMAL', fresco=True, erro=None):
+    def ler_estado():
+        if erro is not None:
+            raise erro
+        return (estado if fresco else None), fresco
+
+    return SimpleNamespace(
+        estado_atual=ler_estado,
+    )
+
+
+def _sensor_cpu_teste(temperatura=70, distancia=30):
+    leitura = SimpleNamespace(
+        temperatura_c=temperatura,
+        distancia_tjmax_c=distancia,
+    )
+    return SimpleNamespace(
+        ultima=lambda: leitura,
+        vigiar_worker=Mock(),
+        motivo_parada_worker=None,
+    )
+
+
 class FakeTelemetry:
     cpu_percent = 40.0
     ram_percent = 60.0
@@ -68,6 +113,70 @@ class FakeTelemetry:
 
 
 class StateStoreTests(unittest.TestCase):
+    def test_consulta_heartbeat_usa_timeout_curto_e_falha_no_lock(self):
+        with tempfile.TemporaryDirectory() as pasta:
+            store = StateStore(os.path.join(pasta, 'states.sqlite3'))
+            comandos = []
+
+            class ConexaoFake:
+                row_factory = None
+
+                def execute(self, comando, *_args):
+                    comandos.append(comando)
+                    return SimpleNamespace(fetchone=lambda: None)
+
+                def close(self):
+                    return None
+
+            with patch(
+                'consumer.state_store.sqlite3.connect',
+                return_value=ConexaoFake(),
+            ) as conectar:
+                store._conectar().close()
+
+            conectar.assert_called_once_with(store.caminho, timeout=10)
+            self.assertIn('PRAGMA busy_timeout=10000', comandos)
+            comandos.clear()
+
+            with patch(
+                'consumer.state_store.sqlite3.connect',
+                return_value=ConexaoFake(),
+            ) as conectar:
+                self.assertEqual(
+                    store.estado_atual_com_atualizacao('host-test'),
+                    (None, None),
+                )
+
+            conectar.assert_called_once_with(store.caminho, timeout=0.15)
+            self.assertIn('PRAGMA busy_timeout=150', comandos)
+
+            with patch(
+                'consumer.state_store.sqlite3.connect',
+                side_effect=sqlite3.OperationalError('database is locked'),
+            ) as conectar:
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.estado_atual_com_atualizacao('host-test')
+
+            conectar.assert_called_once_with(store.caminho, timeout=0.15)
+
+    def test_estado_expoe_heartbeat_atualizado_por_evento(self):
+        with tempfile.TemporaryDirectory() as pasta:
+            store = StateStore(os.path.join(pasta, 'states.sqlite3'))
+            with patch(
+                'consumer.state_store._agora_utc',
+                side_effect=('2026-11-22T12:00:00.000Z', '2026-11-22T12:00:02.000Z'),
+            ):
+                store.processar(_evento('heartbeat-1'))
+                store.processar(_evento('heartbeat-2'))
+
+            self.assertEqual(
+                store.estado_atual_com_atualizacao('host-test'),
+                ('NORMAL', '2026-11-22T12:00:02.000Z'),
+            )
+            self.assertEqual(
+                store.estado_atual_com_atualizacao('ausente'), (None, None),
+            )
+
     def test_escalada_recuperacao_e_idempotencia(self):
         with tempfile.TemporaryDirectory() as pasta:
             caminho = os.path.join(pasta, 'states.sqlite3')
@@ -272,6 +381,89 @@ class StateStoreTests(unittest.TestCase):
         texto = diagnostico_rapido(dados)
         self.assertIn('CPU em nível crítico', texto)
         self.assertIn('RAM quase esgotada', texto)
+
+    def test_temperatura_gpu_critica_nao_classifica_throttling(self):
+        texto = diagnostico_rapido(
+            pb.TelemetryData(
+                cpu_percent=20, ram_percent=30, temp_celsius=95, timestamp='x',
+            )
+        )
+
+        self.assertIn('Temperatura da GPU crítica', texto)
+        self.assertNotIn('throttling', texto.casefold())
+
+
+class StateStoreTimeoutTests(unittest.TestCase):
+    def test_drenagem_usa_timeout_curto_sem_alterar_gravacao(self):
+        class Cursor:
+            def execute(self, *_args, **_kwargs):
+                return self
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+        class Conexao:
+            def execute(self, *_args, **_kwargs):
+                return Cursor()
+
+            def close(self):
+                return None
+
+        store = StateStore.__new__(StateStore)
+        with patch.object(
+            store, '_conectar', return_value=Conexao(),
+        ) as conectar:
+            self.assertFalse(store.evento_processado('evento', timeout=0.2))
+            self.assertEqual(store.alertas_pendentes(timeout=0.2), [])
+
+        self.assertEqual(
+            [chamada.kwargs['timeout'] for chamada in conectar.call_args_list],
+            [0.2, 0.2],
+        )
+
+
+class DiagnosisSchedulerTests(unittest.TestCase):
+    def test_baseline_periodic_and_metric_state_changes_agendam_ia(self):
+        agora = [0.0]
+        agendador = AgendadorDiagnosticos(relogio=lambda: agora[0])
+        dados = pb.TelemetryData(
+            cpu_percent=40, ram_percent=40, temp_celsius=73,
+            timestamp='12:00:00',
+        )
+
+        self.assertTrue(agendador.avaliar(dados)[0])
+        agora[0] = 2.0
+        self.assertFalse(agendador.avaliar(dados)[0])
+        agora[0] = 20.0
+        self.assertTrue(agendador.avaliar(dados)[0])
+
+        agora[0] = 21.0
+        elevado = pb.TelemetryData(
+            cpu_percent=40, ram_percent=40, temp_celsius=75,
+            timestamp='12:00:21',
+        )
+        self.assertTrue(agendador.avaliar(elevado)[0])
+
+        agora[0] = 22.0
+        alto = pb.TelemetryData(
+            cpu_percent=80, ram_percent=40, temp_celsius=75,
+            timestamp='12:00:22',
+        )
+        self.assertTrue(agendador.avaliar(alto)[0])
+
+        agora[0] = 23.0
+        critico = pb.TelemetryData(
+            cpu_percent=85, ram_percent=40, temp_celsius=75,
+            timestamp='12:00:23',
+        )
+        self.assertTrue(agendador.avaliar(critico)[0])
+        agora[0] = 31.9
+        self.assertFalse(agendador.avaliar(critico)[0])
+        agora[0] = 33.0
+        self.assertTrue(agendador.avaliar(critico)[0])
 
 
 class EventTests(unittest.TestCase):
@@ -513,18 +705,204 @@ class EventTests(unittest.TestCase):
 
     def test_analise_nao_dirige_estado_quando_ha_amostras_diretas(self):
         eventos = []
+        inicio_ia = threading.Event()
+
+        class PublicadorFake:
+            def publicar(self, evento):
+                eventos.append(evento)
+
+            def fechar(self, timeout=3.0):
+                return None
+
+        class ClienteFake:
+            def generate(self, **_kwargs):
+                inicio_ia.set()
+                return {'response': 'Diagnóstico de teste.'}
+
         servidor = ServidorMonitorizacao(
-            publicador=SimpleNamespace(publicar=eventos.append),
+            publicador=PublicadorFake(),
         )
         with patch.dict(os.environ, {'OLLAMA_MODEL': 'teste'}):
-            list(servidor.StreamTelemetry([FakeTelemetry()], None))
+            with patch('server.main.ollama.Client', return_value=ClienteFake()):
+                dados = pb.TelemetryData(
+                    cpu_percent=40, ram_percent=60, timestamp='12:00:00',
+                )
+                list(servidor.StreamTelemetry([dados], None))
+                self.assertTrue(inicio_ia.wait(timeout=1.0))
             self.assertTrue(eventos[0]['state_relevant'])
 
             eventos.clear()
             servidor.ativar_amostras_diretas()
-            list(servidor.StreamTelemetry([FakeTelemetry()], None))
+            with patch('server.main.ollama.Client', return_value=ClienteFake()):
+                list(servidor.StreamTelemetry([dados], None))
 
         self.assertFalse(eventos[0]['state_relevant'])
+        servidor.fechar()
+
+    def test_prompt_llm_nao_infere_throttling_pela_temperatura_gpu(self):
+        prompts = []
+        inicio_ia = threading.Event()
+        liberar_ia = threading.Event()
+
+        class ClienteFake:
+            def generate(self, model, prompt):
+                prompts.append(prompt)
+                inicio_ia.set()
+                liberar_ia.wait(timeout=2.0)
+                return {'response': 'Temperatura da GPU elevada.'}
+
+        eventos = []
+
+        class PublicadorFake:
+            def publicar(self, evento):
+                eventos.append(evento)
+
+            def fechar(self, timeout=3.0):
+                return None
+
+        dados = pb.TelemetryData(
+            cpu_percent=30, ram_percent=40, temp_celsius=80, timestamp='12:00:00',
+        )
+        servidor = ServidorMonitorizacao(
+            publicador=PublicadorFake(),
+        )
+        filas = []
+        drenar = servidor._drenar_resultados_ia
+
+        def capturar_fila(fila):
+            filas.append(fila)
+            yield from drenar(fila)
+
+        servidor._drenar_resultados_ia = capturar_fila
+
+        def amostras():
+            yield dados
+            self.assertTrue(inicio_ia.wait(timeout=1.0))
+            liberar_ia.set()
+            limite = time.monotonic() + 1.0
+            while not filas or not filas[0].qsize():
+                if time.monotonic() >= limite:
+                    self.fail('A inferência em background não terminou.')
+                time.sleep(0.01)
+            yield dados
+
+        with patch.dict(os.environ, {'OLLAMA_MODEL': 'teste'}), \
+                patch('server.main.ollama.Client', return_value=ClienteFake()), \
+                patch('server.main.debug_log.registrar'):
+            respostas = list(servidor.StreamTelemetry(amostras(), None))
+
+        self.assertEqual(len(prompts), 1)
+        self.assertIn('temperatura disponível é da gpu', prompts[0].casefold())
+        self.assertIn('não confirma throttling da cpu', prompts[0].casefold())
+        self.assertEqual(
+            [resposta.source for resposta in respostas],
+            ['regra', 'IA', 'cache'],
+        )
+        self.assertFalse(eventos[1]['state_relevant'])
+        servidor.fechar()
+
+    def test_worker_ia_serializa_e_coalesce_amostras_pendentes(self):
+        primeiro_inicio = threading.Event()
+        liberar_primeiro = threading.Event()
+        segundo_inicio = threading.Event()
+        lock = threading.Lock()
+        chamadas = []
+        ativos = [0]
+        max_ativos = [0]
+
+        class ClienteFake:
+            def generate(self, model, prompt):
+                with lock:
+                    chamadas.append(prompt)
+                    numero = len(chamadas)
+                    ativos[0] += 1
+                    max_ativos[0] = max(max_ativos[0], ativos[0])
+                try:
+                    if numero == 1:
+                        primeiro_inicio.set()
+                        liberar_primeiro.wait(timeout=2.0)
+                    else:
+                        segundo_inicio.set()
+                    return {'response': f'Análise {numero}.'}
+                finally:
+                    with lock:
+                        ativos[0] -= 1
+
+        class PublicadorFake:
+            def publicar(self, _evento):
+                return None
+
+            def fechar(self, timeout=3.0):
+                return None
+
+        servidor = ServidorMonitorizacao(publicador=PublicadorFake())
+        servidor.cache_diagnosticos.cooldown = 0
+        resultados = queue.Queue()
+        amostras = [
+            pb.TelemetryData(cpu_percent=10, ram_percent=20),
+            pb.TelemetryData(cpu_percent=20, ram_percent=30),
+            pb.TelemetryData(cpu_percent=30, ram_percent=40),
+        ]
+
+        with patch('server.main.ollama.Client', return_value=ClienteFake()):
+            servidor._enfileirar_ia(amostras[0], 'faixa-1', 'teste', resultados)
+            self.assertTrue(primeiro_inicio.wait(timeout=1.0))
+            servidor._enfileirar_ia(amostras[1], 'faixa-2', 'teste', resultados)
+            servidor._enfileirar_ia(amostras[2], 'faixa-3', 'teste', resultados)
+            liberar_primeiro.set()
+            recebidos = [resultados.get(timeout=2.0) for _ in range(2)]
+
+        self.assertTrue(segundo_inicio.is_set())
+        self.assertEqual(len(chamadas), 2)
+        self.assertIn('10.0% de CPU', chamadas[0])
+        self.assertIn('30.0% de CPU', chamadas[1])
+        self.assertEqual(max_ativos[0], 1)
+        self.assertEqual([texto for _, texto in recebidos], ['Análise 1.', 'Análise 2.'])
+        servidor.fechar()
+
+    def test_feed_identifica_origem_e_mantem_refreshes_ia_iguais(self):
+        class FeedFake:
+            def __init__(self):
+                self.insercoes = []
+
+            def config(self, **_kwargs):
+                return None
+
+            def insert(self, _indice, texto, _tags=None):
+                self.insercoes.append(texto)
+
+            def see(self, _indice):
+                return None
+
+        respostas = [
+            ('12:00:00', 'Sistema estável.', 'IA'),
+            ('12:00:20', 'Sistema estável.', 'IA'),
+            ('12:00:22', 'CPU com carga elevada.', 'regra'),
+            ('12:00:24', 'CPU com carga elevada.', 'regra'),
+            ('12:00:30', 'Sistema estável.', 'cache'),
+        ]
+        app = App.__new__(App)
+        app.coletor = SimpleNamespace(consumir_diagnosticos=lambda: respostas)
+        app._ultimo_diag = None
+        app.feed = FeedFake()
+        app.root = SimpleNamespace(after=lambda *_args: None)
+        app._registrar_historico = lambda *_args, **_kwargs: None
+
+        with patch('app.main.markdown.inserir'):
+            app._atualizar_diagnosticos()
+
+        timestamps = [
+            texto for texto in app.feed.insercoes if ' · ' in texto
+        ]
+        self.assertEqual(
+            timestamps,
+            [
+                '12:00:00 · IA\n',
+                '12:00:20 · IA\n',
+                '12:00:22 · REGRA\n',
+                '12:00:30 · CACHE\n',
+            ],
+        )
 
     def test_send_alert_entrega_notificacao_e_deduplica_id(self):
         class PublicadorFake:
@@ -575,6 +953,147 @@ class SessionHistoryTests(unittest.TestCase):
         outra_sessao.fechar()
 
 
+class HistoryScrollTests(unittest.TestCase):
+    class TextoFake:
+        def __init__(self, top=0.4):
+            self.top = top
+            self.after_idle_callback = None
+            self.insercoes = []
+
+        def yview(self):
+            return self.top, min(1.0, self.top + 0.25)
+
+        def winfo_exists(self):
+            return True
+
+        def configure(self, **_kwargs):
+            return None
+
+        def delete(self, *_args):
+            return None
+
+        def insert(self, _indice, texto, _tags=None):
+            self.insercoes.append(texto)
+
+        def after_idle(self, callback):
+            self.after_idle_callback = callback
+
+        def yview_moveto(self, top):
+            self.top = top
+
+    class ControleFake:
+        def __init__(self):
+            self.texto = None
+            self.habilitado = None
+
+        def config(self, **kwargs):
+            self.texto = kwargs.get('text')
+
+        def set_enabled(self, _enabled):
+            self.habilitado = _enabled
+
+    def _app(self, top=0.4):
+        app = App.__new__(App)
+        app.historico_sessao = SimpleNamespace(registrar=Mock())
+        app._janela_notificacoes = object()
+        app._historico_filtro = SimpleNamespace(get=lambda: 'Todos')
+        app._historico_busca = SimpleNamespace(get=lambda: '')
+        app._historico_offset = 0
+        app._historico_novos = 0
+        app._historico_texto_pagina = '1–2 de 2'
+        app._historico_status = self.ControleFake()
+        app._historico_btn_novos = self.ControleFake()
+        app._historico_btn_antigos = self.ControleFake()
+        app._texto_notificacoes = self.TextoFake(top)
+        app._renderizar_notificacoes = Mock()
+        return app
+
+    def test_registro_novo_nao_redesenha_se_usuario_esta_rolado(self):
+        app = self._app(top=0.4)
+
+        with patch('app.main.debug_log.registrar'):
+            app._registrar_historico(
+                'Notificações', 'Novo alerta', nivel='WARNING',
+            )
+
+        self.assertEqual(app._historico_novos, 1)
+        app._renderizar_notificacoes.assert_not_called()
+        self.assertIn('1 novo registro', app._historico_status.texto)
+        self.assertTrue(app._historico_btn_novos.habilitado)
+
+    def test_registro_novo_no_topo_recarrega_desde_o_inicio(self):
+        app = self._app(top=0.0)
+        app._historico_novos = 3
+
+        with patch('app.main.debug_log.registrar'):
+            app._registrar_historico(
+                'Notificações', 'Novo alerta', nivel='WARNING',
+            )
+
+        self.assertEqual(app._historico_novos, 0)
+        app._renderizar_notificacoes.assert_called_once_with(ir_para_topo=True)
+
+    def test_render_restabelece_scroll_depois_de_reconstruir_texto(self):
+        app = self._app(top=0.55)
+        app._janela_notificacoes = object()
+        app.historico_sessao.buscar = lambda **_kwargs: (
+            [{
+                'categoria': 'Notificações',
+                'nivel': 'INFO',
+                'ocorrido_em': '12:00:00',
+                'host_id': 'host',
+                'origem': 'teste',
+                'mensagem': 'registro antigo',
+            }],
+            101,
+        )
+        app._renderizar_notificacoes = App._renderizar_notificacoes.__get__(
+            app, App,
+        )
+
+        app._renderizar_notificacoes()
+        self.assertEqual(app._texto_notificacoes.top, 0.55)
+        app._texto_notificacoes.after_idle_callback()
+
+        self.assertEqual(app._texto_notificacoes.top, 0.55)
+
+    def test_historico_aplica_markdown_somente_a_origem_ia_e_cache(self):
+        app = self._app(top=0.0)
+        registros = [
+            {
+                'categoria': 'Diagnósticos', 'nivel': 'INFO',
+                'ocorrido_em': '12:00:00', 'host_id': '', 'origem': 'IA',
+                'mensagem': '**CPU:** 80%',
+            },
+            {
+                'categoria': 'Diagnósticos', 'nivel': 'INFO',
+                'ocorrido_em': '12:00:01', 'host_id': '', 'origem': 'regra',
+                'mensagem': '**texto literal da regra**',
+            },
+            {
+                'categoria': 'Notificações', 'nivel': 'WARNING',
+                'ocorrido_em': '12:00:02', 'host_id': '',
+                'origem': 'maquina_estados',
+                'mensagem': 'Transição: **CPU crítica**.',
+            },
+        ]
+        app.historico_sessao.buscar = lambda **_kwargs: (registros, len(registros))
+        app._renderizar_notificacoes = App._renderizar_notificacoes.__get__(
+            app, App,
+        )
+
+        app._renderizar_notificacoes(ir_para_topo=True)
+
+        texto = ''.join(app._texto_notificacoes.insercoes)
+        self.assertIn('CPU:', texto)
+        self.assertNotIn('**CPU**', texto)
+        self.assertNotIn('**CPU crítica**', texto)
+        self.assertIn('**texto literal da regra**', texto)
+        app._texto_notificacoes.after_idle_callback()
+
+        self.assertEqual(app._texto_notificacoes.top, 0.0)
+
+
 class RabbitMQServiceTests(unittest.TestCase):
     def test_inicia_servico_parado_e_aguarda_porta(self):
         with patch.object(rabbitmq_service.sys, 'platform', 'win32'), \
@@ -621,6 +1140,110 @@ class RabbitMQServiceTests(unittest.TestCase):
 
 
 class AppLifecycleTests(unittest.TestCase):
+    def test_aviso_de_processo_novo_exige_estado_critico_atual(self):
+        estado = {'valor': 'NORMAL', 'fresco': True}
+        app = App.__new__(App)
+        app._app_fechando = False
+        app.host_id = 'host-test'
+        app.vigia_processos = object()
+        app.state_heartbeat = SimpleNamespace(
+            estado_atual=lambda: (estado['valor'], estado['fresco']),
+        )
+        app.coletor = SimpleNamespace(ultima=lambda: _amostra(20, 30))
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app._receber_alerta = Mock()
+        processo = {
+            'pid': 123,
+            'name': 'editor.exe',
+            'create_time': 10.0,
+            'exe_path': r'C:\apps\editor.exe',
+        }
+
+        app._receber_processo_novo_critico(processo)
+        app._receber_alerta.assert_not_called()
+
+        estado.update(valor='CRÍTICO')
+        app._receber_processo_novo_critico(processo)
+
+        alerta = app._receber_alerta.call_args.args[0]
+        self.assertEqual(alerta['alert_type'], 'process_started_critical')
+        self.assertIn('já foi iniciado', alerta['message'])
+        self.assertIn('manualmente', alerta['message'])
+        self.assertEqual(alerta['process']['pid'], 123)
+
+    def test_validacao_de_sugestao_usa_heartbeat_ou_amostra_sem_sqlite(self):
+        app = App.__new__(App)
+        app.state_store = SimpleNamespace(
+            estado_atual=Mock(side_effect=AssertionError('SQLite síncrono')),
+        )
+        app.host_id = 'host-test'
+        app.state_heartbeat = _heartbeat_teste('CRÍTICO', True)
+        app.coletor = SimpleNamespace(ultima=lambda: _amostra(20, 30))
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        alerta = {'host_id': 'host-test'}
+
+        self.assertTrue(app._sugestao_ainda_valida(alerta))
+        app.state_store.estado_atual.assert_not_called()
+        self.assertFalse(app._sugestao_ainda_valida({'host_id': 'outro-host'}))
+
+        app.state_heartbeat = _heartbeat_teste('NORMAL', False)
+        app.coletor = SimpleNamespace(ultima=lambda: _amostra(90, 30))
+        self.assertTrue(app._sugestao_ainda_valida(alerta))
+
+        app.coletor = SimpleNamespace(ultima=lambda: _amostra(20, 30))
+        self.assertFalse(app._sugestao_ainda_valida(alerta))
+
+    def test_painel_registra_detalhe_do_sensor_cpu_indisponivel(self):
+        class PillFake:
+            def __init__(self):
+                self.texto = None
+
+            def set(self, texto, _cor):
+                self.texto = texto
+
+        mensagens = []
+        app = App.__new__(App)
+        app.coletor = SimpleNamespace(ultima=lambda: None)
+        app.sensor_cpu = SimpleNamespace(
+            ultima=lambda: None,
+            erro='CPU enumerada; Distance to TjMax sem valor válido.',
+        )
+        app._avisou_temp_cpu = False
+        app.pill_temp_cpu = PillFake()
+        app._set_pill = lambda *args: None
+        app._log = mensagens.append
+        app.root = SimpleNamespace(after=lambda *_args: None)
+
+        app._atualizar_metricas()
+
+        self.assertEqual(app.pill_temp_cpu.texto, 'Temperatura atual: indisponível')
+        self.assertEqual(len(mensagens), 1)
+        self.assertIn('Distance to TjMax', mensagens[0])
+        self.assertIn('permanecerá desativado', mensagens[0])
+
+    def test_pill_cpu_exibe_somente_temperatura_atual(self):
+        class PillFake:
+            def __init__(self):
+                self.texto = None
+
+            def set(self, texto, _cor):
+                self.texto = texto
+
+        app = App.__new__(App)
+        app.coletor = SimpleNamespace(ultima=lambda: None)
+        app.sensor_cpu = SimpleNamespace(
+            ultima=lambda: SimpleNamespace(
+                temperatura_c=70.0, distancia_tjmax_c=30.0,
+            ),
+            erro=None,
+        )
+        app.pill_temp_cpu = PillFake()
+        app.root = SimpleNamespace(after=lambda *_args: None)
+
+        app._atualizar_metricas()
+
+        self.assertEqual(app.pill_temp_cpu.texto, 'Temperatura atual: 70 °C')
+
     def test_popup_de_sugestao_fica_visivel_por_dez_segundos(self):
         class WidgetFake:
             def __init__(self):
@@ -722,6 +1345,7 @@ class AppLifecycleTests(unittest.TestCase):
         app._app_fechando = False
         app.limites = {'cpu_global': 85, 'ram_global': 85}
         app.state_store = SimpleNamespace(estado_atual=lambda _: 'CRÍTICO')
+        app.state_heartbeat = _heartbeat_teste('CRÍTICO', True)
         amostra_atual = SimpleNamespace(cpu=95, ram=20)
         app.coletor = SimpleNamespace(ultima=lambda: amostra_atual)
         app._renderizar_notificacoes = lambda: None
@@ -917,7 +1541,8 @@ class AppLifecycleTests(unittest.TestCase):
         app.notificacoes = [alerta]
         app.root = RootFake()
         app.state_store = SimpleNamespace(estado_atual=lambda _: 'CRÍTICO')
-        app.coletor = SimpleNamespace(ultima=lambda: SimpleNamespace(cpu=90, ram=20))
+        app.state_heartbeat = _heartbeat_teste('CRÍTICO', True)
+        app.coletor = SimpleNamespace(ultima=lambda: _amostra(90, 20))
         app.limites = {'cpu_global': 85, 'ram_global': 85}
         app._renderizar_notificacoes = lambda: None
         app._renderizar_acoes_pendentes = lambda: None
@@ -941,6 +1566,1102 @@ class AppLifecycleTests(unittest.TestCase):
 
         self.assertEqual(finalizacoes[0][1], 'IGNORADO')
         encerrar.assert_not_called()
+
+    def test_teste_de_carga_inicia_processo_auxiliar_limitado(self):
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, texto):
+                self.texto = texto
+
+        class ProcessoFake:
+            def poll(self):
+                return None
+
+        class PaiFake:
+            def create_time(self):
+                return 123.0
+
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(
+            ultima=lambda: _amostra(80, 70),
+        )
+        app.sensor_cpu = _sensor_cpu_teste()
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._log = lambda _mensagem: None
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        processo = ProcessoFake()
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch(
+                    'app.main.psutil.virtual_memory',
+                    return_value=SimpleNamespace(
+                        total=16 * 1024**3, available=5 * 1024**3,
+                        percent=70,
+                    ),
+                ), patch('app.main.psutil.Process', return_value=PaiFake()), \
+                patch('app.main.subprocess.Popen', return_value=processo) as iniciar:
+            app._iniciar_teste_carga()
+
+        comando = iniciar.call_args.args[0]
+        self.assertIn('stress_worker.py', comando[1])
+        ram_cap, reserva, alcancavel = stress_worker.calcular_limite_ram(
+            16 * 1024**3, 5 * 1024**3, 70, 85,
+        )
+        self.assertEqual(int(comando[4]), ram_cap)
+        self.assertEqual(int(comando[5]), reserva)
+        self.assertTrue(alcancavel)
+        self.assertEqual(float(comando[6]), 85)
+        self.assertEqual(float(comando[7]), 85)
+        self.assertEqual(comando[8], '1')
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app.btn_teste_carga.texto, 'Parar Estresse')
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+        app.sensor_cpu.vigiar_worker.assert_called_once_with(processo)
+
+    def test_worker_recebe_limites_globais_sem_margem_artificial(self):
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+        class ProcessoFake:
+            def poll(self):
+                return None
+
+        class PaiFake:
+            def create_time(self):
+                return 123.0
+
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(
+            ultima=lambda: _amostra(80, 80),
+        )
+        app.sensor_cpu = _sensor_cpu_teste()
+        app.limites = {'cpu_global': 99, 'ram_global': 99}
+        app.btn_teste_carga = BotaoFake()
+        mensagens = []
+        app._log = mensagens.append
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch(
+                    'app.main.psutil.virtual_memory',
+                    return_value=SimpleNamespace(
+                        total=16 * 1024**3, available=4 * 1024**3,
+                    ),
+                ), patch('app.main.psutil.Process', return_value=PaiFake()), \
+                patch(
+                    'app.main.subprocess.Popen', return_value=ProcessoFake(),
+                ) as iniciar:
+            app._iniciar_teste_carga()
+
+        argumentos = iniciar.call_args.args[0]
+        self.assertEqual(float(argumentos[6]), 99)
+        self.assertEqual(float(argumentos[7]), 99)
+        self.assertEqual(argumentos[8], '0')
+        self.assertEqual(app.btn_teste_carga.texto, 'Parar Estresse')
+        self.assertTrue(any(
+            'alvo global de ram inalcançável' in msg.casefold()
+            for msg in mensagens
+        ))
+
+    def test_estado_indisponivel_usa_amostra_local_para_aplicar_limite(self):
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste(
+            erro=RuntimeError('store indisponível'),
+        )
+        app.coletor = SimpleNamespace(
+            ultima=lambda: _amostra(85, 30),
+        )
+        app.sensor_cpu = _sensor_cpu_teste()
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        mensagens = []
+        app._log = mensagens.append
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch('app.main.subprocess.Popen') as iniciar:
+            app._iniciar_teste_carga()
+
+        iniciar.assert_not_called()
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+
+    def test_tk_usa_apenas_cache_de_estado_sem_consultar_store(self):
+        app = App.__new__(App)
+        app.state_store = SimpleNamespace(
+            estado_atual_com_atualizacao=Mock(
+                side_effect=AssertionError('não deve consultar SQLite na UI')
+            ),
+        )
+        app.state_heartbeat = _heartbeat_teste('ATENÇÃO', True)
+
+        self.assertEqual(app._estado_teste_carga(), ('ATENÇÃO', True))
+        app.state_store.estado_atual_com_atualizacao.assert_not_called()
+
+    def test_critico_stale_no_start_consulta_amostra_local_atual(self):
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+        class PaiFake:
+            def create_time(self):
+                return 123.0
+
+        for amostra, deve_iniciar in (
+            (_amostra(20, 30), True),
+            (_amostra(20, 30, gpu=90), False),
+        ):
+            with self.subTest(amostra=amostra):
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._iniciando = False
+                app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+                app.host_id = 'host-test'
+                app.servidor = object()
+                app.state_heartbeat = _heartbeat_teste('CRÍTICO', False)
+                app.coletor = SimpleNamespace(ultima=lambda: amostra)
+                app.sensor_cpu = _sensor_cpu_teste()
+                app.limites = {'cpu_global': 85, 'ram_global': 85}
+                app.btn_teste_carga = BotaoFake()
+                app._monitoramento_teste_carga_ativo = False
+                app._monitor_teste_carga_id = None
+                app.processo_teste_carga = None
+                app._log = lambda _mensagem: None
+
+                with patch('app.main.messagebox.askyesno', return_value=True), \
+                        patch(
+                            'app.main.psutil.virtual_memory',
+                            return_value=SimpleNamespace(
+                                total=16 * 1024**3, available=8 * 1024**3,
+                                percent=30,
+                            ),
+                        ), patch(
+                            'app.main.psutil.Process', return_value=PaiFake(),
+                        ), patch('app.main.subprocess.Popen') as iniciar:
+                    app._iniciar_teste_carga()
+
+                self.assertEqual(iniciar.called, deve_iniciar)
+
+    def test_carga_pode_iniciar_ate_atingir_o_limite_global(self):
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, texto):
+                self.texto = texto
+
+        agendamentos = []
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(
+            after=lambda _ms, callback: agendamentos.append(callback) or 'timer',
+        )
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(
+            ultima=lambda: _amostra(84, 40),
+        )
+        app.sensor_cpu = _sensor_cpu_teste()
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        mensagens = []
+        app._log = mensagens.append
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch('app.main.psutil.virtual_memory', return_value=SimpleNamespace(
+                    total=16 * 1024**3, available=8 * 1024**3,
+                )), patch('app.main.psutil.Process', return_value=SimpleNamespace(
+                    create_time=lambda: 123.0,
+                )), patch(
+                    'app.main.subprocess.Popen',
+                    return_value=SimpleNamespace(poll=lambda: None),
+                ) as iniciar:
+            app._iniciar_teste_carga()
+
+        self.assertTrue(iniciar.called)
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app.btn_teste_carga.texto, 'Parar Estresse')
+        self.assertEqual(len(agendamentos), 1)
+        self.assertEqual(float(iniciar.call_args.args[0][6]), 85)
+
+    def test_sessao_permanece_em_monitoramento_sem_amostra(self):
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(ultima=lambda: None)
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        app._log = lambda _mensagem: None
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch('app.main.subprocess.Popen') as iniciar:
+            app._iniciar_teste_carga()
+
+        iniciar.assert_not_called()
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+
+    def test_sessao_permanece_em_monitoramento_sem_reserva_ram(self):
+        class BotaoFake:
+            def set_text(self, _texto):
+                return None
+
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(
+            ultima=lambda: _amostra(30, 40),
+        )
+        app.sensor_cpu = _sensor_cpu_teste()
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        mensagens = []
+        app._log = mensagens.append
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch(
+                    'app.main.psutil.virtual_memory',
+                    return_value=SimpleNamespace(
+                        total=4 * 1024**3, available=700 * 1024**2,
+                    ),
+                ), patch('app.main.subprocess.Popen') as iniciar:
+            app._iniciar_teste_carga()
+
+        iniciar.assert_not_called()
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+        self.assertTrue(any(
+            'alvo global de ram não é alcançável' in mensagem.casefold()
+            for mensagem in mensagens
+        ))
+
+    def test_falha_de_popen_deixa_sessao_monitorando(self):
+        class BotaoFake:
+            def set_text(self, _texto):
+                return None
+
+        class PaiFake:
+            def create_time(self):
+                return 123.0
+
+        mensagens = []
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(
+            ultima=lambda: _amostra(30, 40),
+        )
+        app.sensor_cpu = _sensor_cpu_teste()
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        app._log = mensagens.append
+
+        with patch('app.main.messagebox.askyesno', return_value=True), \
+                patch(
+                    'app.main.psutil.virtual_memory',
+                    return_value=SimpleNamespace(
+                        total=16 * 1024**3, available=8 * 1024**3,
+                    ),
+                ), patch('app.main.psutil.Process', return_value=PaiFake()), \
+                patch(
+                    'app.main.subprocess.Popen', side_effect=OSError('worker indisponível'),
+                ):
+            app._iniciar_teste_carga()
+
+        self.assertIsNone(app.processo_teste_carga)
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+        self.assertIn('worker indisponível', mensagens[-1])
+
+    def test_sistema_critico_recusa_sessao_antes_da_confirmacao(self):
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._iniciando = False
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.host_id = 'host-test'
+        app.servidor = object()
+        estado_atual = Mock(return_value=('CRÍTICO', True))
+        app.state_heartbeat = SimpleNamespace(estado_atual=estado_atual)
+        app.coletor = SimpleNamespace(ultima=lambda: None)
+        app.limites = {'cpu_global': 85, 'ram_global': 85}
+        app.btn_teste_carga = BotaoFake()
+        app._monitoramento_teste_carga_ativo = False
+        app._monitor_teste_carga_id = None
+        app.processo_teste_carga = None
+        app._log = lambda _mensagem: None
+
+        with patch('app.main.messagebox.askyesno') as confirmar, \
+                patch('app.main.subprocess.Popen') as iniciar:
+            app._iniciar_teste_carga()
+
+        iniciar.assert_not_called()
+        confirmar.assert_not_called()
+        estado_atual.assert_called_once_with()
+        self.assertFalse(app._monitoramento_teste_carga_ativo)
+        self.assertIsNone(app._monitor_teste_carga_id)
+
+    def test_revalida_estado_e_amostra_apos_confirmacao(self):
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, texto):
+                self.texto = texto
+
+        class PaiFake:
+            def create_time(self):
+                return 123.0
+
+        for estado_final, amostra_final in (
+            ('CRÍTICO', _amostra(20, 30)),
+            ('NORMAL', _amostra(85, 30)),
+        ):
+            with self.subTest(estado=estado_final, amostra=amostra_final.cpu):
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._iniciando = False
+                app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+                app.host_id = 'host-test'
+                app.servidor = object()
+                app.state_heartbeat = SimpleNamespace(
+                    estado_atual=Mock(side_effect=[
+                        ('NORMAL', True), (estado_final, True),
+                    ]),
+                )
+                app.coletor = SimpleNamespace(ultima=Mock(side_effect=[
+                    _amostra(20, 30), amostra_final,
+                ]))
+                app.sensor_cpu = _sensor_cpu_teste()
+                app.limites = {'cpu_global': 85, 'ram_global': 85}
+                app.btn_teste_carga = BotaoFake()
+                app._monitoramento_teste_carga_ativo = False
+                app._monitor_teste_carga_id = None
+                app.processo_teste_carga = None
+                app._log = lambda _mensagem: None
+
+                with patch('app.main.messagebox.askyesno', return_value=True), \
+                        patch(
+                            'app.main.psutil.virtual_memory',
+                            return_value=SimpleNamespace(
+                                total=16 * 1024**3, available=8 * 1024**3,
+                            ),
+                        ), patch(
+                            'app.main.psutil.Process', return_value=PaiFake(),
+                        ), patch('app.main.subprocess.Popen') as iniciar:
+                    app._iniciar_teste_carga()
+
+                iniciar.assert_not_called()
+                if estado_final == 'CRÍTICO':
+                    self.assertFalse(app._monitoramento_teste_carga_ativo)
+                    self.assertIsNone(app._monitor_teste_carga_id)
+                    self.assertEqual(app.coletor.ultima.call_count, 1)
+                else:
+                    self.assertTrue(app._monitoramento_teste_carga_ativo)
+                    self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+                    self.assertEqual(app._monitor_teste_carga_id, 'timer')
+                    self.assertEqual(app.coletor.ultima.call_count, 2)
+
+    def test_parar_teste_de_carga_encerra_worker(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+                self.enabled = None
+
+            def set_text(self, texto):
+                self.texto = texto
+
+            def set_enabled(self, enabled):
+                self.enabled = enabled
+
+        processo = ProcessoFake()
+        app = App.__new__(App)
+        app.processo_teste_carga = processo
+        app._monitor_teste_carga_id = None
+        app._limites_teste_carga = {'cpu': 90, 'ram': 88}
+        app.btn_teste_carga = BotaoFake()
+        app.servidor = object()
+        app._app_fechando = False
+        app._log = lambda _mensagem: None
+
+        app._parar_teste_carga('parado_pelo_usuario')
+
+        self.assertTrue(processo.encerrado)
+        self.assertIsNone(app.processo_teste_carga)
+        self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+
+    def test_botao_parar_estresse_pausa_worker_e_mantem_monitoramento(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        mensagens = []
+        processo = ProcessoFake()
+        app = App.__new__(App)
+        app.processo_teste_carga = processo
+        app._monitoramento_teste_carga_ativo = True
+        app._monitor_teste_carga_id = None
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.btn_teste_carga = SimpleNamespace(
+            texto=None,
+            set_text=lambda texto: setattr(app.btn_teste_carga, 'texto', texto),
+            set_enabled=lambda _enabled: None,
+        )
+        app.servidor = object()
+        app._app_fechando = False
+        app._log = mensagens.append
+
+        app._alternar_teste_carga()
+
+        self.assertTrue(processo.encerrado)
+        self.assertIsNone(app.processo_teste_carga)
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+        self.assertTrue(any('continua monitorando' in msg for msg in mensagens))
+
+    def test_ui_reconcilia_motivo_de_corte_do_watchdog_sensor(self):
+        class ProcessoFake:
+            def poll(self):
+                return -9
+
+        mensagens = []
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._monitoramento_teste_carga_ativo = True
+        app.processo_teste_carga = ProcessoFake()
+        app._monitor_teste_carga_id = None
+        app._limites_teste_carga = {'cpu': 85, 'ram': 85}
+        app.btn_teste_carga = SimpleNamespace(
+            set_text=lambda _texto: None, set_enabled=lambda _enabled: None,
+        )
+        app.servidor = object()
+        app.sensor_cpu = SimpleNamespace(motivo_parada_worker='limite_termico_cpu')
+        app._log = mensagens.append
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+
+        app._monitorar_teste_carga()
+
+        self.assertIsNone(app.processo_teste_carga)
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertTrue(any('chegou a 10 °C do TjMax' in msg for msg in mensagens))
+        self.assertTrue(any('continua monitorando' in msg for msg in mensagens))
+
+    def test_falha_ao_parar_preserva_worker_e_reagenda_monitor(self):
+        class ProcessoFake:
+            codigo_saida = None
+
+            def poll(self):
+                return self.codigo_saida
+
+            def terminate(self):
+                raise OSError('acesso negado')
+
+            def kill(self):
+                raise OSError('acesso negado')
+
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, _texto):
+                self.texto = _texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        agendamentos = []
+        processo = ProcessoFake()
+        app = App.__new__(App)
+        app.processo_teste_carga = processo
+        app._monitor_teste_carga_id = None
+        app._limites_teste_carga = {'cpu': 90, 'ram': 88}
+        app._motivo_parada_teste_carga = None
+        app.host_id = 'host-test'
+        app.root = SimpleNamespace(
+            after=lambda _ms, callback: agendamentos.append(callback) or 'timer',
+        )
+        app.state_heartbeat = _heartbeat_teste()
+        app.coletor = SimpleNamespace(
+            ultima=lambda: SimpleNamespace(cpu=30, ram=40),
+        )
+        app.btn_teste_carga = BotaoFake()
+        app.servidor = object()
+        app._app_fechando = False
+        mensagens = []
+        app._log = mensagens.append
+
+        app._parar_teste_carga('parado_pelo_usuario')
+
+        self.assertIs(app.processo_teste_carga, processo)
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+        self.assertEqual(agendamentos, [app._monitorar_teste_carga])
+        self.assertIn('worker continua ativo', mensagens[0])
+        self.assertNotIn('encerrado', mensagens[0])
+
+        agendamentos[0]()
+
+        self.assertIs(app.processo_teste_carga, processo)
+        self.assertEqual(len(agendamentos), 2)
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+
+        processo.codigo_saida = 4
+        agendamentos[-1]()
+
+        self.assertIn('teto de segurança de CPU (código 4)', mensagens[-1])
+        self.assertNotIn('interrompido manualmente', mensagens[-1])
+
+    def test_alternar_reconcilia_worker_que_ja_terminou_sem_iniciar_outro(self):
+        class ProcessoFake:
+            def poll(self):
+                return 4
+
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, _texto):
+                self.texto = _texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        cancelados = []
+        mensagens = []
+        app = App.__new__(App)
+        app.processo_teste_carga = ProcessoFake()
+        app._monitor_teste_carga_id = 'timer-antigo'
+        app._limites_teste_carga = {'cpu': 90, 'ram': 88}
+        app._motivo_parada_teste_carga = None
+        app.root = SimpleNamespace(after_cancel=cancelados.append)
+        app.btn_teste_carga = BotaoFake()
+        app.servidor = object()
+        app._app_fechando = False
+        app._log = mensagens.append
+        app._iniciar_teste_carga = Mock()
+
+        app._alternar_teste_carga()
+
+        app._iniciar_teste_carga.assert_not_called()
+        self.assertIsNone(app.processo_teste_carga)
+        self.assertEqual(cancelados, ['timer-antigo'])
+        self.assertIn('teto de segurança de CPU (código 4)', mensagens[0])
+
+    def test_monitor_registra_conclusao_normal_com_duracao_e_codigo(self):
+        class ProcessoFake:
+            def poll(self):
+                return 0
+
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, _texto):
+                self.texto = _texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        mensagens = []
+        agendamentos = []
+        app = App.__new__(App)
+        app.root = SimpleNamespace(
+            after=lambda _ms, callback: agendamentos.append(callback) or 'timer',
+        )
+        app._monitoramento_teste_carga_ativo = True
+        app.processo_teste_carga = ProcessoFake()
+        app._monitor_teste_carga_id = None
+        app._limites_teste_carga = {'cpu': 90, 'ram': 88}
+        app.btn_teste_carga = BotaoFake()
+        app.servidor = object()
+        app._app_fechando = False
+        app._log = mensagens.append
+
+        app._monitorar_teste_carga()
+
+        self.assertIsNone(app.processo_teste_carga)
+        self.assertIn('encerrado normalmente (código 0)', mensagens[0])
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+        self.assertEqual(app._monitor_teste_carga_id, 'timer')
+
+        agendamentos[0]()
+
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        self.assertEqual(len(agendamentos), 2)
+
+    def _criar_app_com_parada_aceita(self):
+        class ProcessoFake:
+            codigo_saida = None
+
+            def poll(self):
+                return self.codigo_saida
+
+            def terminate(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired('worker-fake', timeout)
+
+            def kill(self):
+                raise OSError('acesso negado')
+
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, _texto):
+                self.texto = _texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        mensagens = []
+        agendamentos = []
+        cancelados = []
+        processo = ProcessoFake()
+        app = App.__new__(App)
+        app.processo_teste_carga = processo
+        app._monitor_teste_carga_id = None
+        app._limites_teste_carga = {'cpu': 90, 'ram': 88}
+        app._motivo_parada_teste_carga = None
+        app._motivo_parada_aceito_teste_carga = None
+        app.root = SimpleNamespace(
+            after=lambda _ms, callback: agendamentos.append(callback) or 'timer',
+            after_cancel=cancelados.append,
+        )
+        app.btn_teste_carga = BotaoFake()
+        app.servidor = object()
+        app._app_fechando = False
+        app._log = mensagens.append
+        app._parar_teste_carga('parado_pelo_usuario')
+        self.assertEqual(
+            app._motivo_parada_aceito_teste_carga, 'parado_pelo_usuario',
+        )
+        processo.codigo_saida = 1
+        return app, agendamentos, cancelados, mensagens
+
+    def test_monitor_prioriza_motivo_manual_aceito_sobre_codigo_de_saida(self):
+        app, agendamentos, _cancelados, mensagens = (
+            self._criar_app_com_parada_aceita()
+        )
+
+        agendamentos[0]()
+
+        self.assertIn('interrompido manualmente', mensagens[-1])
+        self.assertNotIn('falha inesperada', mensagens[-1])
+
+    def test_click_prioriza_motivo_manual_aceito_sobre_codigo_de_saida(self):
+        app, _agendamentos, cancelados, mensagens = (
+            self._criar_app_com_parada_aceita()
+        )
+
+        app._alternar_teste_carga()
+
+        self.assertEqual(cancelados, ['timer'])
+        self.assertIn('interrompido manualmente', mensagens[-1])
+        self.assertNotIn('falha inesperada', mensagens[-1])
+
+    def test_monitor_prioriza_corte_termico_sobre_manual_aceito(self):
+        app, agendamentos, _cancelados, mensagens = (
+            self._criar_app_com_parada_aceita()
+        )
+        app.sensor_cpu = SimpleNamespace(
+            motivo_parada_worker='limite_termico_cpu',
+        )
+
+        agendamentos[0]()
+
+        self.assertIn('10 °C do TjMax', mensagens[-1])
+        self.assertNotIn('interrompido manualmente', mensagens[-1])
+
+    def test_monitor_pausa_worker_nos_limites_preservando_sessao(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, _texto):
+                self.texto = _texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        for estado, fresco, cpu, ram, motivo in (
+            ('CRÍTICO', True, 30, 40, 'estado CRÍTICO'),
+            ('NORMAL', False, 85, 40, 'limite de CPU de segurança'),
+            ('NORMAL', False, 30, 85, 'limite de RAM de segurança'),
+            ('AUSENTE', False, 85, 40, 'limite de CPU de segurança'),
+        ):
+            with self.subTest(motivo=motivo):
+                processo = ProcessoFake()
+                mensagens = []
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._monitoramento_teste_carga_ativo = True
+                app.host_id = 'host-test'
+                app.root = SimpleNamespace(
+                    after=lambda _ms, _callback: 'timer',
+                    after_cancel=lambda _id: None,
+                )
+                app.processo_teste_carga = processo
+                app._monitor_teste_carga_id = None
+                app._limites_teste_carga = {'cpu': 85, 'ram': 85}
+                app.limites = {'cpu_global': 85, 'ram_global': 85}
+                app.btn_teste_carga = BotaoFake()
+                app.servidor = object()
+                app.state_heartbeat = (
+                    None if estado == 'AUSENTE'
+                    else _heartbeat_teste(estado, fresco)
+                )
+                app.coletor = SimpleNamespace(
+                    ultima=lambda: _amostra(cpu, ram),
+                )
+                app.sensor_cpu = _sensor_cpu_teste()
+                app._log = mensagens.append
+
+                app._monitorar_teste_carga()
+
+                self.assertTrue(processo.encerrado)
+                self.assertIsNone(app.processo_teste_carga)
+                self.assertTrue(app._monitoramento_teste_carga_ativo)
+                self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+                self.assertEqual(app._monitor_teste_carga_id, 'timer')
+                self.assertTrue(any(motivo in mensagem for mensagem in mensagens))
+
+    def test_estado_fresco_aguarda_critico_apesar_de_amostra_no_limite(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        processo = ProcessoFake()
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._monitoramento_teste_carga_ativo = True
+        app.host_id = 'host-test'
+        app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+        app.processo_teste_carga = processo
+        app._monitor_teste_carga_id = None
+        app._limites_teste_carga = {'cpu': 85, 'ram': 85}
+        app.btn_teste_carga = SimpleNamespace(
+            set_text=lambda _texto: None, set_enabled=lambda _enabled: None,
+        )
+        app.servidor = object()
+        app.state_heartbeat = _heartbeat_teste('ATENÇÃO', True)
+        app.coletor = SimpleNamespace(ultima=lambda: _amostra(86, 30))
+        app.sensor_cpu = _sensor_cpu_teste()
+        app._log = lambda _mensagem: None
+
+        app._monitorar_teste_carga()
+
+        self.assertFalse(processo.encerrado)
+        self.assertIs(app.processo_teste_carga, processo)
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+
+    def test_critico_stale_usa_amostra_local_incluindo_gpu(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        for amostra, esperado in (
+            (_amostra(30, 40), False),
+            (_amostra(85, 40), True),
+            (_amostra(30, 40, gpu=90), True),
+            (_amostra(30, 40, gpu_mem=90), True),
+            (_amostra(30, 40, temp=90), True),
+        ):
+            with self.subTest(amostra=amostra):
+                processo = ProcessoFake()
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._monitoramento_teste_carga_ativo = True
+                app.host_id = 'host-test'
+                app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+                app.processo_teste_carga = processo
+                app._monitor_teste_carga_id = None
+                app._limites_teste_carga = {'cpu': 85, 'ram': 85}
+                app.limites = {'cpu_global': 85, 'ram_global': 85}
+                app.btn_teste_carga = SimpleNamespace(
+                    set_text=lambda _texto: None, set_enabled=lambda _enabled: None,
+                )
+                app.servidor = object()
+                app.state_heartbeat = _heartbeat_teste('CRÍTICO', False)
+                app.coletor = SimpleNamespace(ultima=lambda: amostra)
+                app.sensor_cpu = _sensor_cpu_teste()
+                app._log = lambda _mensagem: None
+
+                app._monitorar_teste_carga()
+
+                self.assertEqual(processo.encerrado, esperado)
+                if esperado:
+                    self.assertIsNone(app.processo_teste_carga)
+                else:
+                    self.assertIs(app.processo_teste_carga, processo)
+
+    def test_sensor_ausente_ou_cutoff_tjmax_impede_iniciar_worker(self):
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+        for sensor in (None, _sensor_cpu_teste(distancia=10)):
+            with self.subTest(sensor=sensor):
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._iniciando = False
+                app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+                app.host_id = 'host-test'
+                app.servidor = object()
+                app.state_heartbeat = _heartbeat_teste()
+                app.coletor = SimpleNamespace(ultima=lambda: _amostra(20, 30))
+                app.sensor_cpu = sensor
+                app.limites = {'cpu_global': 85, 'ram_global': 85}
+                app.btn_teste_carga = BotaoFake()
+                app._monitoramento_teste_carga_ativo = False
+                app._monitor_teste_carga_id = None
+                app.processo_teste_carga = None
+                app._log = lambda _mensagem: None
+
+                with patch('app.main.messagebox.askyesno', return_value=True), \
+                        patch('app.main.subprocess.Popen') as iniciar:
+                    app._iniciar_teste_carga()
+
+                iniciar.assert_not_called()
+                self.assertTrue(app._monitoramento_teste_carga_ativo)
+                self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
+
+    def test_sensor_termico_ou_amostra_stale_interrompe_worker_sem_parar_sessao(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        for sensor, amostra, motivo in (
+            (_sensor_cpu_teste(distancia=10), _amostra(30, 40), '10 °C do TjMax'),
+            (_sensor_cpu_teste(), _amostra(30, 40, time.monotonic() - 7), 'desatualizada'),
+            (None, _amostra(30, 40), 'indisponível'),
+        ):
+            with self.subTest(motivo=motivo):
+                processo = ProcessoFake()
+                mensagens = []
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._monitoramento_teste_carga_ativo = True
+                app.host_id = 'host-test'
+                app.root = SimpleNamespace(after=lambda _ms, _callback: 'timer')
+                app.processo_teste_carga = processo
+                app._monitor_teste_carga_id = None
+                app._limites_teste_carga = {'cpu': 85, 'ram': 85}
+                app.btn_teste_carga = SimpleNamespace(
+                    set_text=lambda _texto: None, set_enabled=lambda _enabled: None,
+                )
+                app.servidor = object()
+                app.state_heartbeat = _heartbeat_teste()
+                app.coletor = SimpleNamespace(ultima=lambda: amostra)
+                app.sensor_cpu = sensor
+                app._log = mensagens.append
+
+                app._monitorar_teste_carga()
+
+                self.assertTrue(processo.encerrado)
+                self.assertTrue(app._monitoramento_teste_carga_ativo)
+                self.assertIsNone(app.processo_teste_carga)
+                self.assertTrue(any(motivo in mensagem for mensagem in mensagens))
+
+    def test_botao_em_monitor_only_permite_nova_carga_sem_cancelar_timer(self):
+        class BotaoFake:
+            def __init__(self):
+                self.texto = None
+
+            def set_text(self, texto):
+                self.texto = texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        app = App.__new__(App)
+        app._monitoramento_teste_carga_ativo = True
+        app.processo_teste_carga = None
+        app._monitor_teste_carga_id = 'timer'
+        app.root = SimpleNamespace(after_cancel=Mock())
+        app.btn_teste_carga = BotaoFake()
+        app.servidor = object()
+        app._app_fechando = False
+        app._log = lambda _mensagem: None
+        app._iniciar_teste_carga = Mock()
+
+        app._alternar_teste_carga()
+
+        self.assertTrue(app._monitoramento_teste_carga_ativo)
+        app.root.after_cancel.assert_not_called()
+        app._iniciar_teste_carga.assert_called_once_with()
+
+    def test_parada_da_coleta_e_fechamento_terminam_sessao_e_worker(self):
+        class ProcessoFake:
+            def __init__(self):
+                self.encerrado = False
+
+            def poll(self):
+                return 0 if self.encerrado else None
+
+            def terminate(self):
+                self.encerrado = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        class BotaoFake:
+            def set_text(self, texto):
+                self.texto = texto
+
+            def set_enabled(self, _enabled):
+                return None
+
+        for motivo in ('parada_da_coleta', 'fechamento_do_painel'):
+            with self.subTest(motivo=motivo):
+                cancelados = []
+                processo = ProcessoFake()
+                app = App.__new__(App)
+                app._monitoramento_teste_carga_ativo = True
+                app.processo_teste_carga = processo
+                app._monitor_teste_carga_id = 'timer'
+                app._limites_teste_carga = {'cpu': 82, 'ram': 82}
+                app.root = SimpleNamespace(after_cancel=cancelados.append)
+                app.btn_teste_carga = BotaoFake()
+                app.servidor = object()
+                app._app_fechando = motivo == 'fechamento_do_painel'
+                app._log = lambda _mensagem: None
+
+                app._parar_teste_carga(motivo)
+
+                self.assertFalse(app._monitoramento_teste_carga_ativo)
+                self.assertTrue(processo.encerrado)
+                self.assertIsNone(app.processo_teste_carga)
+                self.assertEqual(cancelados, ['timer'])
+        self.assertEqual(app.btn_teste_carga.texto, 'ESTRESSAR')
 
     def test_sessao_do_painel_usa_paths_proprios_e_restaura_ambiente(self):
         app = App.__new__(App)
@@ -976,6 +2697,97 @@ class AppLifecycleTests(unittest.TestCase):
                 )
             )
 
+    def test_lifecycle_inicia_e_para_heartbeat_tambem_em_falha_de_start(self):
+        class BotaoFake:
+            def set_enabled(self, _enabled):
+                return None
+
+        class ServicerFake:
+            def ativar_amostras_diretas(self):
+                return None
+
+            def publicar_amostra_estado(self, _dados):
+                return None
+
+        for falhar_sensor in (False, True):
+            with self.subTest(falhar_sensor=falhar_sensor):
+                heartbeat = SimpleNamespace(
+                    iniciar=Mock(), parar=Mock(),
+                )
+                app = App.__new__(App)
+                app._app_fechando = False
+                app._iniciando = True
+                app._log = lambda _mensagem: None
+                app._receber_alerta = lambda _alerta: None
+                app.coletor = SimpleNamespace(
+                    ao_amostra=None, iniciar=Mock(),
+                )
+                app.sensor_cpu = SimpleNamespace(
+                    iniciar=Mock(
+                        side_effect=RuntimeError('sensor startup falhou')
+                        if falhar_sensor else None,
+                    ),
+                    parar=Mock(),
+                )
+                app.state_store = None
+                app.state_heartbeat = None
+                app.host_id = 'host-test'
+                app._iniciar_consumidor = Mock()
+                app._verificar_ollama_async = Mock()
+                app._parar_consumidor = Mock()
+                app._encerrar_rabbitmq = Mock()
+                app._finalizar_sessao = Mock()
+                app.btn_iniciar = BotaoFake()
+                app.btn_parar = BotaoFake()
+                app.btn_teste_carga = BotaoFake()
+                app.pill_servidor = object()
+                app._set_pill = Mock()
+
+                with patch('app.main.ServidorMonitorizacao', return_value=ServicerFake()), \
+                        patch('app.main.criar_servidor', return_value=object()), \
+                        patch('app.main.StateHeartbeat', return_value=heartbeat) as criar_cache, \
+                        patch('app.main.VigiaNovosProcessos') as criar_vigia, \
+                        patch('app.main.parar_servidor') as parar_servidor:
+                    app._continuar_inicio(
+                        50051, True, 'RabbitMQ ativo', object(),
+                    )
+
+                criar_cache.assert_called_once()
+                heartbeat.iniciar.assert_called_once_with()
+                if falhar_sensor:
+                    heartbeat.parar.assert_called_once_with()
+                    parar_servidor.assert_called_once()
+                    app.coletor.iniciar.assert_not_called()
+                    criar_vigia.assert_not_called()
+                else:
+                    heartbeat.parar.assert_not_called()
+                    app.coletor.iniciar.assert_called_once_with(porta=50051)
+                    criar_vigia.assert_called_once()
+                    criar_vigia.return_value.iniciar.assert_called_once_with()
+                    app._parar_vigia_processos()
+                    criar_vigia.return_value.parar.assert_called_once_with()
+                    app._parar_state_heartbeat()
+                    heartbeat.parar.assert_called_once_with()
+
+    def test_state_store_e_criado_na_thread_de_preparacao(self):
+        agendados = []
+        store = object()
+        app = App.__new__(App)
+        app._app_fechando = False
+        app._encerrar_rabbitmq = Mock()
+        app.root = SimpleNamespace(
+            after=lambda *args: agendados.append(args),
+        )
+
+        with patch('app.main.garantir_rabbitmq', return_value=(True, 'ativo')), \
+                patch('app.main.StateStore', return_value=store) as criar_store:
+            app._preparar_rabbitmq(50051)
+
+        criar_store.assert_called_once_with()
+        self.assertEqual(len(agendados), 1)
+        self.assertEqual(agendados[0][1], app._continuar_inicio)
+        self.assertEqual(agendados[0][5], store)
+
     def test_parar_espera_ultimo_evento_e_notificacao(self):
         class BotaoFake:
             def set_enabled(self, enabled):
@@ -1006,16 +2818,21 @@ class AppLifecycleTests(unittest.TestCase):
         app._encerrar_rabbitmq = lambda: None
         app._finalizar_sessao = lambda _motivo: None
         app._iniciando = False
+        app._monitoramento_teste_carga_ativo = True
+        app.processo_teste_carga = None
+        app._monitor_teste_carga_id = None
+        heartbeat = SimpleNamespace(parar=Mock())
+        app.state_heartbeat = heartbeat
 
         class StoreFake:
             def __init__(self):
                 self.consultas = 0
 
-            def evento_processado(self, event_id):
+            def evento_processado(self, event_id, timeout=10):
                 self.consultas += 1
                 return self.consultas >= 2
 
-            def alertas_pendentes(self):
+            def alertas_pendentes(self, timeout=10):
                 return [] if self.consultas >= 2 else [{'alert_id': 'x'}]
 
         app.state_store = StoreFake()
@@ -1026,6 +2843,8 @@ class AppLifecycleTests(unittest.TestCase):
 
         self.assertGreaterEqual(app.state_store.consultas, 2)
         self.assertLess(time.monotonic() - inicio, 0.8)
+        self.assertFalse(app._monitoramento_teste_carga_ativo)
+        heartbeat.parar.assert_called_once_with()
 
     def test_parar_nao_espera_consumidor_se_outbox_esta_pendente(self):
         class BotaoFake:
@@ -1041,10 +2860,10 @@ class AppLifecycleTests(unittest.TestCase):
                 return 1
 
         class StoreFake:
-            def evento_processado(self, event_id):
+            def evento_processado(self, event_id, timeout=10):
                 raise AssertionError('Não deve consultar drenagem com outbox pendente')
 
-            def alertas_pendentes(self):
+            def alertas_pendentes(self, timeout=10):
                 raise AssertionError('Não deve consultar alertas com outbox pendente')
 
         servicer = SimpleNamespace(

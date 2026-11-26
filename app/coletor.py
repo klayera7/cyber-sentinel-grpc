@@ -142,7 +142,8 @@ class Coletor:
                     if not self._ativo:
                         break
                     agora = datetime.now().strftime('%H:%M:%S')
-                    self.fila_diag.put((agora, resposta.diagnosis))
+                    origem = getattr(resposta, 'source', '') or 'regra'
+                    self.fila_diag.put((agora, resposta.diagnosis, origem))
             except grpc.RpcError as e:
                 self._reportar_erro(f'Erro gRPC: {e.details() or e}')
             except Exception as e:

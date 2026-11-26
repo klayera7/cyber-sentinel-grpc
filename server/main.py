@@ -1,4 +1,5 @@
 import os
+import queue
 import sys
 import math
 import threading
@@ -22,13 +23,15 @@ import system_monitor_pb2_grpc as pb2_grpc
 from messaging.eventos import criar_evento
 from messaging import debug_log
 from server.diagnostico import (
+    AgendadorDiagnosticos,
     CacheDiagnostico,
-    chave_estado,
     diagnostico_rapido,
-    estado_interessante,
     limites_configurados,
 )
 from server.rabbit_publisher import PublicadorRabbitMQ
+
+
+_OLLAMA_GENERATION_LOCK = threading.Lock()
 
 
 def _host_ollama():
@@ -54,6 +57,12 @@ class ServidorMonitorizacao(pb2_grpc.SystemMonitorServicer):
         self._alertas_vistos = OrderedDict()
         self._amostras_diretas = False
         self.ultimo_evento_estado = None
+        self._llm_condition = threading.Condition()
+        # shortcut: one local collector; multi-host use needs per-stream pending slots.
+        self._llm_pendente = None
+        self._llm_thread = None
+        self._llm_fechando = False
+        self._cliente_ollama = None
 
     def iniciar_publicador(self):
         self.publicador.iniciar()
@@ -82,6 +91,17 @@ class ServidorMonitorizacao(pb2_grpc.SystemMonitorServicer):
         self.publicador.publicar(evento)
 
     def fechar(self):
+        with self._llm_condition:
+            self._llm_fechando = True
+            self._llm_pendente = None
+            trabalhador_ia = self._llm_thread
+            self._llm_condition.notify_all()
+        if (
+            trabalhador_ia is not None
+            and trabalhador_ia.is_alive()
+            and trabalhador_ia is not threading.current_thread()
+        ):
+            trabalhador_ia.join(timeout=0.2)
         self.publicador.fechar(timeout=3.0)
 
     def _log(self, mensagem):
@@ -89,6 +109,159 @@ class ServidorMonitorizacao(pb2_grpc.SystemMonitorServicer):
             self.ao_log(mensagem)
         else:
             print(mensagem)
+
+    def _enfileirar_ia(self, dados, chave, modelo, fila_resultados):
+        snapshot = pb2.TelemetryData()
+        snapshot.CopyFrom(dados)
+        with self._llm_condition:
+            if self._llm_fechando:
+                return
+            self._llm_pendente = (snapshot, chave, modelo, fila_resultados)
+            if self._llm_thread is None or not self._llm_thread.is_alive():
+                self._llm_thread = threading.Thread(
+                    target=self._loop_ia, name='diagnostico-ollama', daemon=True,
+                )
+                self._llm_thread.start()
+            self._llm_condition.notify()
+
+    def _atualizar_ia_pendente(self, dados, chave, modelo, fila_resultados):
+        snapshot = pb2.TelemetryData()
+        snapshot.CopyFrom(dados)
+        with self._llm_condition:
+            if self._llm_pendente is not None and not self._llm_fechando:
+                self._llm_pendente = (snapshot, chave, modelo, fila_resultados)
+                self._llm_condition.notify()
+
+    def _cancelar_ia_pendente(self, fila_resultados):
+        with self._llm_condition:
+            if (
+                self._llm_pendente is not None
+                and self._llm_pendente[3] is fila_resultados
+            ):
+                self._llm_pendente = None
+
+    def _loop_ia(self):
+        while True:
+            with self._llm_condition:
+                while self._llm_pendente is None and not self._llm_fechando:
+                    if not self._llm_condition.wait(timeout=1.0):
+                        if self._llm_pendente is None:
+                            self._llm_thread = None
+                            return
+                if self._llm_fechando:
+                    self._llm_thread = None
+                    return
+                espera = self.cache_diagnosticos.espera_chamada_llm()
+                if espera > 0:
+                    self._llm_condition.wait(timeout=espera)
+                    continue
+                tarefa = self._llm_pendente
+                self._llm_pendente = None
+                if not self.cache_diagnosticos.iniciar_chamada_llm():
+                    if self._llm_pendente is None:
+                        self._llm_pendente = tarefa
+                    self._llm_condition.wait(timeout=0.05)
+                    continue
+
+            dados, chave, modelo, fila_resultados = tarefa
+            try:
+                texto = self._gerar_diagnostico_ia(dados, modelo)
+                if texto:
+                    self.cache_diagnosticos.armazenar(chave, texto)
+                    fila_resultados.put((dados, texto))
+            except Exception as erro:
+                debug_log.registrar(
+                    'diagnostico', 'resultado_ia_falhou', nivel='ERROR',
+                    erro_tipo=type(erro).__name__, erro=erro,
+                )
+            finally:
+                self.cache_diagnosticos.finalizar_chamada_llm()
+
+    def _gerar_diagnostico_ia(self, dados, modelo):
+        extras = []
+        if dados.HasField('gpu_percent'):
+            texto_gpu = f'GPU em {dados.gpu_percent:.1f}% de uso'
+            if dados.HasField('gpu_mem_percent'):
+                texto_gpu += f' ({dados.gpu_mem_percent:.1f}% da VRAM)'
+            extras.append(texto_gpu)
+        if dados.HasField('temp_celsius'):
+            extras.append(
+                f'temperatura da GPU em {dados.temp_celsius:.1f} °C'
+            )
+
+        detalhe = f", {' e '.join(extras)}" if extras else ''
+        prompt = (
+            f'Analise de forma muito breve e direta o estado de um sistema '
+            f'com {dados.cpu_percent:.1f}% de CPU e '
+            f'{dados.ram_percent:.1f}% de RAM{detalhe}.'
+            ' Não infira nem afirme throttling: a temperatura disponível é '
+            'da GPU e não confirma throttling da CPU.'
+        )
+        try:
+            with _OLLAMA_GENERATION_LOCK:
+                if self._cliente_ollama is None:
+                    self._cliente_ollama = ollama.Client(host=_host_ollama())
+                resposta = self._cliente_ollama.generate(
+                    model=modelo, prompt=prompt,
+                )
+            texto = str(_extrair_texto(resposta)).strip()
+            if texto:
+                return texto
+            debug_log.registrar(
+                'diagnostico', 'consulta_ia_vazia', nivel='WARNING', model=modelo,
+            )
+        except Exception as erro:
+            debug_log.registrar(
+                'diagnostico', 'consulta_ia_falhou', nivel='ERROR',
+                model=modelo, erro_tipo=type(erro).__name__, erro=erro,
+            )
+            print(f'[Servidor] Falha na consulta à IA: {erro}')
+        return None
+
+    @staticmethod
+    def _drenar_resultados_ia(fila_resultados):
+        while True:
+            try:
+                yield fila_resultados.get_nowait()
+            except queue.Empty:
+                return
+
+    def _publicar_diagnostico(self, dados, diagnostico, origem, state_relevant):
+        resumo = f'CPU {dados.cpu_percent:.0f}% | RAM {dados.ram_percent:.0f}%'
+        if dados.HasField('gpu_percent'):
+            resumo += f' | GPU {dados.gpu_percent:.0f}%'
+        if dados.HasField('temp_celsius'):
+            resumo += f' | GPU temp {dados.temp_celsius:.0f}°C'
+        print(f'-> Recebido: {resumo}')
+        print(f'<- [{origem}] {diagnostico}')
+        print('-' * 40)
+        debug_log.registrar(
+            'diagnostico', 'resultado', origem=origem,
+            cpu_percent=dados.cpu_percent, ram_percent=dados.ram_percent,
+            gpu_percent=(dados.gpu_percent if dados.HasField('gpu_percent') else None),
+            gpu_mem_percent=(
+                dados.gpu_mem_percent if dados.HasField('gpu_mem_percent') else None
+            ),
+            gpu_temp_celsius=(
+                dados.temp_celsius if dados.HasField('temp_celsius') else None
+            ),
+            diagnosis=diagnostico,
+        )
+        try:
+            evento = criar_evento(dados, diagnostico, origem)
+            evento['state_relevant'] = state_relevant
+            debug_log.registrar(
+                'rabbitmq', 'evento_criado', event_id=evento['event_id'],
+                host_id=evento['host_id'], occurred_at=evento['occurred_at'],
+                diagnosis_source=origem,
+                state_relevant=evento['state_relevant'],
+            )
+            self.publicador.publicar(evento)
+        except Exception as erro:
+            debug_log.registrar(
+                'rabbitmq', 'evento_outbox_falhou', nivel='ERROR', erro=erro,
+            )
+            self._log(f'[RabbitMQ] Não foi possível gravar evento no outbox: {erro}')
 
     def SendAlert(self, request, context):
         mensagem = (request.log_message or '').strip()
@@ -213,107 +386,49 @@ class ServidorMonitorizacao(pb2_grpc.SystemMonitorServicer):
 
     def StreamTelemetry(self, request_iterator, context):
         modelo = os.getenv('OLLAMA_MODEL', 'llama3.1')
-        cliente = None
+        agendador = AgendadorDiagnosticos()
+        fila_resultados_ia = queue.Queue()
         print('[Servidor] Ligação de streaming estabelecida com um Coletor!')
         debug_log.registrar('grpc', 'stream_conectado')
 
-        for dados in request_iterator:
-            chave = chave_estado(dados)
-            interessante = estado_interessante(dados)
-            diagnostico = (
-                self.cache_diagnosticos.obter(chave) if interessante else None
-            )
-            origem = 'cache' if diagnostico is not None else 'regra'
-
-            if diagnostico is None:
-                chamar_ia = (
-                    interessante
-                    and self.cache_diagnosticos.iniciar_chamada_llm()
-                )
-                if chamar_ia:
-                    extras = []
-                    if dados.HasField('gpu_percent'):
-                        texto_gpu = f'GPU em {dados.gpu_percent:.1f}% de uso'
-                        if dados.HasField('gpu_mem_percent'):
-                            texto_gpu += f' ({dados.gpu_mem_percent:.1f}% da VRAM)'
-                        extras.append(texto_gpu)
-                    if dados.HasField('temp_celsius'):
-                        extras.append(
-                            f'temperatura da GPU em {dados.temp_celsius:.1f} °C'
-                        )
-
-                    detalhe = ''
-                    if extras:
-                        detalhe = ', ' + ' e '.join(extras)
-                    prompt = (
-                        f'Analise de forma muito breve e direta o estado de um sistema '
-                        f'com {dados.cpu_percent:.1f}% de CPU e '
-                        f'{dados.ram_percent:.1f}% de RAM{detalhe}.'
+        try:
+            for dados in request_iterator:
+                for dados_ia, texto_ia in self._drenar_resultados_ia(
+                    fila_resultados_ia,
+                ):
+                    self._publicar_diagnostico(
+                        dados_ia, texto_ia, 'IA', state_relevant=False,
                     )
-                    if dados.HasField('temp_celsius'):
-                        prompt += ' Comente o risco de throttling se a temperatura estiver alta.'
+                    yield pb2.AnalysisResponse(diagnosis=texto_ia, source='IA')
 
-                    try:
-                        if cliente is None:
-                            cliente = ollama.Client(host=_host_ollama())
-                        resposta_ia = cliente.generate(model=modelo, prompt=prompt)
-                        texto_ia = str(_extrair_texto(resposta_ia)).strip()
-                        if texto_ia:
-                            diagnostico = texto_ia
-                            self.cache_diagnosticos.armazenar(chave, diagnostico)
-                            origem = 'IA'
-                        else:
-                            diagnostico = diagnostico_rapido(dados)
-                    except Exception as e:
-                        debug_log.registrar(
-                            'diagnostico', 'consulta_ia_falhou', nivel='ERROR',
-                            model=modelo, erro_tipo=type(e).__name__, erro=e,
-                        )
-                        print(f'[Servidor] Falha na consulta à IA: {e}')
-                        diagnostico = diagnostico_rapido(dados)
-                    finally:
-                        self.cache_diagnosticos.finalizar_chamada_llm()
-                else:
+                solicitar_ia, chave, interessante = agendador.avaliar(dados)
+                if solicitar_ia:
+                    self._enfileirar_ia(
+                        dados, chave, modelo, fila_resultados_ia,
+                    )
                     diagnostico = diagnostico_rapido(dados)
+                    origem = 'regra'
+                else:
+                    self._atualizar_ia_pendente(
+                        dados, chave, modelo, fila_resultados_ia,
+                    )
+                    diagnostico = (
+                        self.cache_diagnosticos.obter(chave)
+                        if interessante else None
+                    )
+                    origem = 'cache' if diagnostico is not None else 'regra'
+                    if diagnostico is None:
+                        diagnostico = diagnostico_rapido(dados)
 
-            resumo = f'CPU {dados.cpu_percent:.0f}% | RAM {dados.ram_percent:.0f}%'
-            if dados.HasField('gpu_percent'):
-                resumo += f' | GPU {dados.gpu_percent:.0f}%'
-            if dados.HasField('temp_celsius'):
-                resumo += f' | GPU temp {dados.temp_celsius:.0f}°C'
-            print(f'-> Recebido: {resumo}')
-            print(f'<- [{origem}] {diagnostico}')
-            print('-' * 40)
-            debug_log.registrar(
-                'diagnostico', 'resultado', origem=origem,
-                cpu_percent=dados.cpu_percent, ram_percent=dados.ram_percent,
-                gpu_percent=(dados.gpu_percent if dados.HasField('gpu_percent') else None),
-                gpu_mem_percent=(
-                    dados.gpu_mem_percent if dados.HasField('gpu_mem_percent') else None
-                ),
-                gpu_temp_celsius=(
-                    dados.temp_celsius if dados.HasField('temp_celsius') else None
-                ),
-                diagnosis=diagnostico,
-            )
-
-            try:
-                evento = criar_evento(dados, diagnostico, origem)
-                evento['state_relevant'] = not self._amostras_diretas
-                debug_log.registrar(
-                    'rabbitmq', 'evento_criado', event_id=evento['event_id'],
-                    host_id=evento['host_id'], occurred_at=evento['occurred_at'],
-                    diagnosis_source=origem,
-                    state_relevant=evento['state_relevant'],
+                self._publicar_diagnostico(
+                    dados,
+                    diagnostico,
+                    origem,
+                    state_relevant=not self._amostras_diretas,
                 )
-                self.publicador.publicar(evento)
-            except Exception as e:
-                debug_log.registrar(
-                    'rabbitmq', 'evento_outbox_falhou', nivel='ERROR', erro=e,
-                )
-                self._log(f'[RabbitMQ] Não foi possível gravar evento no outbox: {e}')
-
-            yield pb2.AnalysisResponse(diagnosis=diagnostico)
+                yield pb2.AnalysisResponse(diagnosis=diagnostico, source=origem)
+        finally:
+            self._cancelar_ia_pendente(fila_resultados_ia)
 
 
 def criar_servidor(porta: int = 50051, servicer=None) -> grpc.Server:

@@ -49,6 +49,53 @@ def estado_interessante(dados, cpu_limit=None, ram_limit=None):
     )
 
 
+class AgendadorDiagnosticos:
+    def __init__(self, relogio=None):
+        self._relogio = relogio or time.monotonic
+        self._chave_anterior = None
+        self._estado_anterior = None
+        self._ultima_solicitacao = None
+
+    def avaliar(self, dados):
+        agora = self._relogio()
+        chave = chave_estado(dados)
+        cpu_limit, ram_limit = limites_configurados()
+        interessante = estado_interessante(dados, cpu_limit, ram_limit)
+        gpu = _opcional(dados, 'gpu_percent') or 0
+        vram = _opcional(dados, 'gpu_mem_percent') or 0
+        temperatura = _opcional(dados, 'temp_celsius') or 0
+        estado = (
+            interessante,
+            dados.cpu_percent >= cpu_limit,
+            dados.ram_percent >= ram_limit,
+            gpu >= 90,
+            vram >= 90,
+            temperatura >= 90,
+        )
+        mudou_metricas = (
+            self._chave_anterior is not None and chave != self._chave_anterior
+        )
+        mudou_estado = (
+            self._estado_anterior is not None and estado != self._estado_anterior
+        )
+        intervalo = 10.0 if interessante else 20.0
+        periodico = (
+            self._ultima_solicitacao is None
+            or agora - self._ultima_solicitacao >= intervalo
+        )
+        solicitar = (
+            self._chave_anterior is None
+            or mudou_metricas
+            or mudou_estado
+            or periodico
+        )
+        self._chave_anterior = chave
+        self._estado_anterior = estado
+        if solicitar:
+            self._ultima_solicitacao = agora
+        return solicitar, chave, interessante
+
+
 def diagnostico_rapido(dados, cpu_limit=None, ram_limit=None):
     if cpu_limit is None or ram_limit is None:
         cpu_limit, ram_limit = limites_configurados()
@@ -60,7 +107,7 @@ def diagnostico_rapido(dados, cpu_limit=None, ram_limit=None):
     if temperatura is not None:
         if temperatura >= 90:
             alertas.append(
-                f'Temperatura da GPU crítica ({temperatura:.0f} °C), com risco elevado de throttling.'
+                f'Temperatura da GPU crítica ({temperatura:.0f} °C); verifique a refrigeração.'
             )
         elif temperatura >= 75:
             alertas.append(
@@ -97,7 +144,7 @@ def diagnostico_rapido(dados, cpu_limit=None, ram_limit=None):
 
 
 class CacheDiagnostico:
-    def __init__(self, max_entradas=100, ttl=600.0, cooldown=4.0, relogio=None):
+    def __init__(self, max_entradas=100, ttl=600.0, cooldown=5.0, relogio=None):
         self.max_entradas = max_entradas
         self.ttl = ttl
         self.cooldown = cooldown
@@ -149,6 +196,13 @@ class CacheDiagnostico:
             self._ultima_chamada = agora
             self._llm_em_andamento = True
             return True
+
+    def espera_chamada_llm(self):
+        agora = self._relogio()
+        with self._lock:
+            if self._ultima_chamada is None:
+                return 0.0
+            return max(0.0, self.cooldown - (agora - self._ultima_chamada))
 
     def finalizar_chamada_llm(self):
         with self._lock:
