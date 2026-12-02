@@ -777,8 +777,8 @@ class App:
             'received_at': datetime.now().astimezone().isoformat(),
             'process': {
                 **processo,
-                'cpu_percent': 0.0,
-                'ram_percent': 0.0,
+                'cpu_percent': processo.get('cpu_percent', 0.0),
+                'ram_percent': processo.get('ram_percent', 0.0),
             },
         }
         self._receber_alerta(alerta)

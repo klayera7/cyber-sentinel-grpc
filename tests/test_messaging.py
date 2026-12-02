@@ -1157,6 +1157,9 @@ class AppLifecycleTests(unittest.TestCase):
             'name': 'editor.exe',
             'create_time': 10.0,
             'exe_path': r'C:\apps\editor.exe',
+            'cpu_percent': 42.0,
+            'ram_percent': 7.5,
+            'rss_bytes': 4096,
         }
 
         app._receber_processo_novo_critico(processo)
@@ -1170,6 +1173,8 @@ class AppLifecycleTests(unittest.TestCase):
         self.assertIn('já foi iniciado', alerta['message'])
         self.assertIn('manualmente', alerta['message'])
         self.assertEqual(alerta['process']['pid'], 123)
+        self.assertEqual(alerta['process']['cpu_percent'], 42.0)
+        self.assertEqual(alerta['process']['ram_percent'], 7.5)
 
     def test_validacao_de_sugestao_usa_heartbeat_ou_amostra_sem_sqlite(self):
         app = App.__new__(App)
