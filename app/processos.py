@@ -95,6 +95,22 @@ def coletar_processos(limite=PROCESSOS_POR_AMOSTRA):
     return amostras[:limite]
 
 
+def medir_uso_processo(pid, intervalo=0.3):
+    try:
+        processo = psutil.Process(pid)
+        cpu_bruto = processo.cpu_percent(interval=intervalo)
+        memoria_rss = processo.memory_info().rss
+    except (psutil.Error, OSError):
+        return {'cpu_percent': 0.0, 'ram_percent': 0.0, 'rss_bytes': 0}
+    cores = max(psutil.cpu_count(logical=True) or 1, 1)
+    memoria_total = max(psutil.virtual_memory().total, 1)
+    return {
+        'cpu_percent': max(0.0, min(100.0, cpu_bruto / cores)),
+        'ram_percent': max(0.0, min(100.0, memoria_rss / memoria_total * 100.0)),
+        'rss_bytes': memoria_rss,
+    }
+
+
 def _caminho_executavel(caminho):
     return os.path.normcase(os.path.normpath(os.path.abspath(caminho)))
 
@@ -222,7 +238,7 @@ class VigiaNovosProcessos:
             try:
                 if not self.estado_critico():
                     continue
-                self.ao_novo_processo(processo)
+                self.ao_novo_processo({**processo, **medir_uso_processo(pid)})
             except Exception:
                 continue
             self._avisos[executavel] = agora
